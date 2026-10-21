@@ -1,3 +1,9 @@
+# the dataset isn't going anywhere :)
+data/
+*.pdf
+
+
+#------- The obvious--------
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -78,6 +84,7 @@ target/
 
 # Jupyter Notebook
 .ipynb_checkpoints
+*.ipynb
 
 # IPython
 profile_default/
