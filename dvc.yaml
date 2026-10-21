@@ -1,0 +1,8 @@
+stages:
+  build_features:
+    cmd: python src/build_features.py
+    deps:
+    - data/combined.csv
+    - src/build_features.py
+    outs:
+    - data/features.csv

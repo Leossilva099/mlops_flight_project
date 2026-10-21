@@ -1,0 +1,18 @@
+schema: '2.0'
+stages:
+  build_features:
+    cmd: python src/build_features.py
+    deps:
+    - path: data/combined.csv
+      hash: md5
+      md5: 3ddb0999b4a1a4475046cb0036dfdcc8
+      size: 6130301017
+    - path: src/build_features.py
+      hash: md5
+      md5: d44b79b59f04143f060b43d566c40a22
+      size: 6459
+    outs:
+    - path: data/features.csv
+      hash: md5
+      md5: 0b2d94c911373acaa0cebef057801e80
+      size: 2833244854
