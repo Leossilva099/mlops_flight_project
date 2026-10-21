@@ -1,5 +1,9 @@
 # the dataset isn't going anywhere :)
-data/
+
+data/*
+!data/*.dvc
+!data/.gitignore
+
 *.pdf
 
 
