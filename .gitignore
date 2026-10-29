@@ -221,3 +221,9 @@ __marimo__/
 
 data/
 .Ds_Store
+
+# DVC files
+.dvc/
+
+# a file i used to download data
+download_data.ipynb
