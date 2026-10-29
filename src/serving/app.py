@@ -1,92 +1,253 @@
-from flask import Flask, request, jsonify
-import mlflow.pyfunc
-import pandas as pd
+"""FastAPI inference service for flight arrival delay severity."""
+import logging
+import math
 import os
+from contextlib import asynccontextmanager
+from typing import Any, Literal
 
-# Allow all hosts to connect to Mlflow
-os.environ["MLFLOW_ALLOWED_HOSTS"] = "*"
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field
 
-# Configure MLflow tracking URI and authentication
-mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5050"))
-app = Flask(__name__)
+# Reuse uvicorn's logger so messages show up in `docker logs`.
+logger = logging.getLogger("uvicorn.error")
 
-MODEL_NAME = os.getenv('MLFLOW_MODEL_NAME')
-if not MODEL_NAME:
-    raise EnvironmentError("Missing required env var: MLFLOW_MODEL_NAME")
+LABELS = ("on_time", "moderate_delay", "severe_delay")
+Label = Literal["on_time", "moderate_delay", "severe_delay"]
 
-MODEL_ALIAS = os.getenv("MODEL_ALIAS")
+NUMERIC, CATEGORICAL = "numeric", "categorical"
 
-# Try to load model once on startup
-try:
-    app.config["MODEL"] = mlflow.pyfunc.load_model(
-        model_uri=f"models:/{MODEL_NAME}@{MODEL_ALIAS}"
-    )
-    print("Model loaded successfully at startup.")
-except Exception as e:
-    app.config["MODEL"] = None
-    print(f"Could not load model at startup: {e}")
-    print("App will start without a model. You can load it later using /reload.")
+# Raw BTS fields passed to the model, in this column order, with the type each
+# value is coerced to. This is the only place to edit once the evaluation
+# server's field list is confirmed. Fields not listed here are ignored; missing
+# or unparseable values become NaN for the model's preprocessing to handle.
+FLIGHT_FIELDS = {
+    "YEAR": NUMERIC,
+    "QUARTER": NUMERIC,
+    "MONTH": NUMERIC,
+    "DAY_OF_MONTH": NUMERIC,
+    "DAY_OF_WEEK": NUMERIC,
+    "FL_DATE": CATEGORICAL,
+    "OP_UNIQUE_CARRIER": CATEGORICAL,
+    "OP_CARRIER_AIRLINE_ID": NUMERIC,
+    "OP_CARRIER": CATEGORICAL,
+    "TAIL_NUM": CATEGORICAL,
+    "OP_CARRIER_FL_NUM": NUMERIC,
+    "ORIGIN_AIRPORT_ID": NUMERIC,
+    "ORIGIN_AIRPORT_SEQ_ID": NUMERIC,
+    "ORIGIN_CITY_MARKET_ID": NUMERIC,
+    "ORIGIN": CATEGORICAL,
+    "ORIGIN_CITY_NAME": CATEGORICAL,
+    "ORIGIN_STATE_ABR": CATEGORICAL,
+    "ORIGIN_STATE_FIPS": NUMERIC,
+    "ORIGIN_STATE_NM": CATEGORICAL,
+    "ORIGIN_WAC": NUMERIC,
+    "DEST_AIRPORT_ID": NUMERIC,
+    "DEST_AIRPORT_SEQ_ID": NUMERIC,
+    "DEST_CITY_MARKET_ID": NUMERIC,
+    "DEST": CATEGORICAL,
+    "DEST_CITY_NAME": CATEGORICAL,
+    "DEST_STATE_ABR": CATEGORICAL,
+    "DEST_STATE_FIPS": NUMERIC,
+    "DEST_STATE_NM": CATEGORICAL,
+    "DEST_WAC": NUMERIC,
+    "CRS_DEP_TIME": NUMERIC,
+    "DEP_TIME_BLK": CATEGORICAL,
+    "CRS_ARR_TIME": NUMERIC,
+    "ARR_TIME_BLK": CATEGORICAL,
+    "CRS_ELAPSED_TIME": NUMERIC,
+    "DISTANCE": NUMERIC,
+    "DISTANCE_GROUP": NUMERIC,
+}
+
+DEFAULT_CHUNK_SIZE = 10_000
+TRUE_VALUES = {"1", "true", "yes"}
 
 
-@app.route("/model-info", methods=["GET"])
-def model_info():
-    """Return current model alias version + run ID hash"""
+class ClassifyRequest(BaseModel):
+    # Records are deliberately untyped: a malformed record is coerced to NaNs
+    # instead of rejecting the whole batch.
+    instances: list[Any] = Field(min_length=1)
+
+
+class ClassifyResponse(BaseModel):
+    classifications: list[Label]
+
+
+class DummyModel:
+    """Stand-in used when SERVING_DUMMY_MODE is set; never contacts MLflow."""
+
+    def predict(self, frame: pd.DataFrame) -> list[str]:
+        return ["on_time"] * len(frame)
+
+
+def _required_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing required env var: {name}")
+    return value
+
+
+def _chunk_size() -> int:
+    raw = os.getenv("PREDICT_CHUNK_SIZE", str(DEFAULT_CHUNK_SIZE))
     try:
-        from mlflow.tracking import MlflowClient
-        client = MlflowClient()
-        alias_info = client.get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
-        return jsonify(
-            model_name=MODEL_NAME,
-            alias=MODEL_ALIAS,
-            version=alias_info.version,
-            run_id=alias_info.run_id,  # Commit SHA is stored in run_id (if you passed it)
-        )
-    except Exception as e:
-        return jsonify(error=str(e)), 500
+        size = int(raw)
+    except ValueError:
+        size = 0
+    if size < 1:
+        raise RuntimeError(f"PREDICT_CHUNK_SIZE must be a positive integer, got {raw!r}")
+    return size
 
 
-@app.route("/health", methods=["GET"])
-def health():
-    """Simple health check."""
-    return jsonify(status="healthy", model_loaded=app.config["MODEL"] is not None)
+def _model_uri(state) -> str:
+    return f"models:/{state.model_name}@{state.model_alias}"
 
 
-@app.route("/predict", methods=["POST"])
-def predict():
-    """Make predictions using the model stored in app config."""
-    model = app.config["MODEL"]
+def _load_model(model_uri: str):
+    import mlflow.pyfunc  # Imported lazily so dummy mode never loads MLflow.
+
+    return mlflow.pyfunc.load_model(model_uri=model_uri)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    state = app.state
+    state.model_name = _required_env("MLFLOW_MODEL_NAME")
+    state.model_alias = _required_env("MODEL_ALIAS")
+    state.dummy = os.getenv("SERVING_DUMMY_MODE", "").strip().lower() in TRUE_VALUES
+    state.chunk_size = _chunk_size()
+    state.model = None
+
+    if state.dummy:
+        state.model = DummyModel()
+        logger.info("Dummy mode: every record is classified as on_time; MLflow is not contacted.")
+    else:
+        try:
+            state.model = _load_model(_model_uri(state))
+            logger.info("Loaded model %s", _model_uri(state))
+        except Exception:
+            # Start anyway so /health can report it; POST /reload retries.
+            logger.exception("Could not load model %s at startup", _model_uri(state))
+    yield
+
+
+app = FastAPI(title="Flight delay severity classifier", lifespan=lifespan)
+
+
+def _to_number(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return math.nan
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return math.nan
+    return number if math.isfinite(number) else math.nan
+
+
+def _to_category(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.strip() or np.nan
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return str(value)
+    return np.nan
+
+
+def _records_to_frame(records: list[Any]) -> pd.DataFrame:
+    """Build the model input with a fixed set of columns and dtypes."""
+    rows = [record if isinstance(record, dict) else {} for record in records]
+    columns = {}
+    for name, kind in FLIGHT_FIELDS.items():
+        if kind == NUMERIC:
+            columns[name] = pd.Series([_to_number(row.get(name)) for row in rows], dtype="float64")
+        else:
+            columns[name] = pd.Series([_to_category(row.get(name)) for row in rows], dtype="object")
+    return pd.DataFrame(columns)
+
+
+def _as_labels(predictions: Any, expected: int) -> list[str]:
+    if isinstance(predictions, pd.DataFrame):
+        if predictions.shape[1] != 1:
+            raise ValueError(f"model returned {predictions.shape[1]} output columns, expected 1")
+        predictions = predictions.iloc[:, 0]
+    values = np.asarray(predictions, dtype=object).ravel().tolist()
+    if len(values) != expected:
+        raise ValueError(f"model returned {len(values)} predictions for {expected} records")
+    unknown = sorted({repr(value) for value in values if value not in LABELS})
+    if unknown:
+        raise ValueError(f"model returned unknown labels: {', '.join(unknown[:5])}")
+    return [str(value) for value in values]
+
+
+def _predict_labels(model, records: list[Any], chunk_size: int) -> list[str]:
+    """Predict in fixed-size chunks to bound memory use on large batches."""
+    labels = []
+    for start in range(0, len(records), chunk_size):
+        chunk = records[start:start + chunk_size]
+        labels.extend(_as_labels(model.predict(_records_to_frame(chunk)), len(chunk)))
+    return labels
+
+
+@app.get("/health")
+def health(request: Request):
+    state = request.app.state
+    return {
+        "status": "healthy",
+        "mode": "dummy" if state.dummy else "mlflow",
+        "model_loaded": state.model is not None,
+    }
+
+
+@app.get("/model-info")
+def model_info(request: Request):
+    state = request.app.state
+    info = {
+        "mode": "dummy" if state.dummy else "mlflow",
+        "model_name": state.model_name,
+        "alias": state.model_alias,
+    }
+    if state.dummy:
+        return info
+    try:
+        from mlflow import MlflowClient
+
+        version = MlflowClient().get_model_version_by_alias(state.model_name, state.model_alias)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not query MLflow: {exc}")
+    return {**info, "version": version.version, "run_id": version.run_id}
+
+
+@app.post("/classify", response_model=ClassifyResponse)
+def classify(body: ClassifyRequest, request: Request):
+    # A plain `def` runs in FastAPI's thread pool, so a slow predict does not
+    # block the event loop.
+    state = request.app.state
+    model = state.model  # Read once so a concurrent /reload can't switch models mid-batch.
     if model is None:
-        return jsonify(error="Model not loaded. Please call /reload first."), 503
-
+        raise HTTPException(status_code=503, detail="Model not loaded. POST /reload to retry loading it.")
     try:
-        data = request.get_json()
-        if not data:
-            return jsonify(error="No JSON data provided"), 400
-        
-        if "data" not in data or "columns" not in data:
-            return jsonify(error="Missing required fields: 'data' and 'columns'"), 400
-        
-        df = pd.DataFrame(data["data"], columns=data["columns"])
-        preds = model.predict(df)
-        return jsonify(predictions=preds.tolist())
-    except KeyError as e:
-        return jsonify(error=f"Missing required field: {str(e)}"), 400
-    except ValueError as e:
-        return jsonify(error=f"Invalid data format: {str(e)}"), 400
-    except Exception as e:
-        return jsonify(error=f"Prediction failed: {str(e)}"), 500
+        labels = _predict_labels(model, body.instances, state.chunk_size)
+    except Exception as exc:
+        logger.exception("Prediction failed")
+        raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}")
+    return ClassifyResponse(classifications=labels)
 
 
-@app.route("/reload", methods=["GET"])
-def reload_model():
-    """Reload model from MLflow and store in Flask app config."""
+@app.post("/reload")
+def reload_model(request: Request):
+    state = request.app.state
+    if state.dummy:
+        return {"message": "Dummy mode: nothing to reload."}
     try:
-        model = mlflow.pyfunc.load_model(model_uri=f"models:/{MODEL_NAME}@{MODEL_ALIAS}")
-        app.config["MODEL"] = model
-        return jsonify(message="Model reloaded successfully.")
-    except Exception as e:
-        return jsonify(error=f"Failed to load model: {e}"), 500
+        model = _load_model(_model_uri(state))
+    except Exception as exc:
+        logger.exception("Could not reload model %s", _model_uri(state))
+        raise HTTPException(status_code=502, detail=f"Failed to load model {_model_uri(state)}: {exc}")
+    state.model = model
+    return {"message": f"Model {_model_uri(state)} reloaded successfully."}
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080)
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=8080)
