@@ -1,0 +1,19 @@
+aliases: []
+creation_timestamp: 1793442188502
+current_stage: None
+deployment_job_state: null
+description: null
+last_updated_timestamp: 1793442188502
+metrics: null
+model_id: m-01cbaa6290084c41b0b6ac6f7b5b1994
+name: flight-delay-lgbm
+params: null
+run_id: 4374a4052fc5479f9d812d25715e427d
+run_link: null
+source: models:/m-01cbaa6290084c41b0b6ac6f7b5b1994
+status: READY
+status_message: null
+storage_location: file:///Users/arthursophiatti/Library/CloudStorage/GoogleDrive-arthurtucogss@gmail.com/My
+  Drive/Universidade/Mestrado/2 Ano/Lab Avançado de IA/mlops_flight_project/src/training/mlruns/133535213518149652/models/m-01cbaa6290084c41b0b6ac6f7b5b1994/artifacts
+user_id: null
+version: 2

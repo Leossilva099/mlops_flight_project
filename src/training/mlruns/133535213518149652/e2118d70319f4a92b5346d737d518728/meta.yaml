@@ -1,0 +1,15 @@
+artifact_uri: file:///Users/arthursophiatti/Library/CloudStorage/GoogleDrive-arthurtucogss@gmail.com/My
+  Drive/Universidade/Mestrado/2 Ano/Lab Avançado de IA/mlops_flight_project/src/training/mlruns/133535213518149652/e2118d70319f4a92b5346d737d518728/artifacts
+end_time: 1793442336159
+entry_point_name: ''
+experiment_id: '133535213518149652'
+lifecycle_stage: active
+run_id: e2118d70319f4a92b5346d737d518728
+run_name: sweep_sf0.1_local-te
+source_name: ''
+source_type: 4
+source_version: ''
+start_time: 1793442292942
+status: 3
+tags: []
+user_id: arthursophiatti

@@ -1,0 +1,47 @@
+artifact_path: "file:///Users/arthursophiatti/Library/CloudStorage/GoogleDrive-arthurtucogss@gmail.com/My\
+  \ Drive/Universidade/Mestrado/2 Ano/Lab Avan\xE7ado de IA/mlops_flight_project/src/training/mlruns/133535213518149652/models/m-0ec3288997a04b4eb2395057271cac08/artifacts"
+flavors:
+  lightgbm:
+    code: null
+    data: model.pkl
+    lgb_version: 4.7.0
+    model_class: lightgbm.sklearn.LGBMRegressor
+  python_function:
+    data: model.pkl
+    env:
+      conda: conda.yaml
+      virtualenv: python_env.yaml
+    loader_module: mlflow.lightgbm
+    python_version: 3.13.14
+is_signature_from_type_hint: false
+mlflow_version: 3.4.0
+model_id: m-0ec3288997a04b4eb2395057271cac08
+model_size_bytes: 1813641
+model_uuid: m-0ec3288997a04b4eb2395057271cac08
+prompts: null
+run_id: 3d7bd27a213047928fa49a0ae7580f16
+saved_input_example_info:
+  artifact_path: input_example.json
+  pandas_orient: split
+  serving_input_path: serving_input_example.json
+  type: dataframe
+signature:
+  inputs: '[{"type": "integer", "name": "QUARTER", "required": true}, {"type": "integer",
+    "name": "MONTH", "required": true}, {"type": "integer", "name": "DAY_OF_MONTH",
+    "required": true}, {"type": "integer", "name": "DAY_OF_WEEK", "required": true},
+    {"type": "integer", "name": "OP_CARRIER_AIRLINE_ID", "required": true}, {"type":
+    "integer", "name": "OP_CARRIER_FL_NUM", "required": true}, {"type": "integer",
+    "name": "ORIGIN_AIRPORT_ID", "required": true}, {"type": "integer", "name": "ORIGIN_CITY_MARKET_ID",
+    "required": true}, {"type": "integer", "name": "ORIGIN_STATE_FIPS", "required":
+    true}, {"type": "integer", "name": "ORIGIN_WAC", "required": true}, {"type": "integer",
+    "name": "DEST_AIRPORT_ID", "required": true}, {"type": "integer", "name": "DEST_CITY_MARKET_ID",
+    "required": true}, {"type": "integer", "name": "DEST_STATE_FIPS", "required":
+    true}, {"type": "integer", "name": "DEST_WAC", "required": true}, {"type": "integer",
+    "name": "CRS_DEP_TIME", "required": true}, {"type": "integer", "name": "CRS_ARR_TIME",
+    "required": true}, {"type": "float", "name": "CRS_ELAPSED_TIME", "required": true},
+    {"type": "float", "name": "DISTANCE", "required": true}, {"type": "integer", "name":
+    "DISTANCE_GROUP", "required": true}]'
+  outputs: '[{"type": "tensor", "tensor-spec": {"dtype": "float64", "shape": [-1]}}]'
+  params: null
+type_hint_from_example: false
+utc_time_created: '2026-10-31 10:23:06.209626'

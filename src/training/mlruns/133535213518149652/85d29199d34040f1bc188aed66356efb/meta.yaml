@@ -1,0 +1,15 @@
+artifact_uri: file:///Users/arthursophiatti/Library/CloudStorage/GoogleDrive-arthurtucogss@gmail.com/My
+  Drive/Universidade/Mestrado/2 Ano/Lab Avançado de IA/mlops_flight_project/src/training/mlruns/133535213518149652/85d29199d34040f1bc188aed66356efb/artifacts
+end_time: 1793442179104
+entry_point_name: ''
+experiment_id: '133535213518149652'
+lifecycle_stage: active
+run_id: 85d29199d34040f1bc188aed66356efb
+run_name: n300_leaves31_lr0.05
+source_name: ''
+source_type: 4
+source_version: ''
+start_time: 1793442172605
+status: 3
+tags: []
+user_id: arthursophiatti

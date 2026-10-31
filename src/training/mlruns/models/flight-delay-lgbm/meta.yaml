@@ -1,0 +1,11 @@
+aliases:
+  local-test: '1'
+  local-test3: '3'
+  local-test4: '4'
+  staging: '4'
+creation_timestamp: 1793441695586
+deployment_job_id: null
+deployment_job_state: null
+description: null
+last_updated_timestamp: 1793442336271
+name: flight-delay-lgbm

@@ -1,0 +1,11 @@
+artifact_location: file:///Users/arthursophiatti/Library/CloudStorage/GoogleDrive-arthurtucogss@gmail.com/My
+  Drive/Universidade/Mestrado/2 Ano/Lab Avançado de IA/mlops_flight_project/src/training/mlruns/133535213518149652/models/m-ae8d6ce5ea254393976aa9f8de97085e/artifacts
+creation_timestamp: 1793442333143
+experiment_id: '133535213518149652'
+last_updated_timestamp: 1793442336148
+model_id: m-ae8d6ce5ea254393976aa9f8de97085e
+model_type: null
+name: model
+source_run_id: 892b748fa2e84e1497cfb08f22ec8bca
+status: 2
+status_message: null
