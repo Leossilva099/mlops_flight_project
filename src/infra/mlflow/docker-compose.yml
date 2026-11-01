@@ -1,0 +1,11 @@
+services:
+  mlflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    container_name: mlflow
+    restart: unless-stopped
+    ports:
+      - "5050:5050"
+    volumes:
+      - ./mlflow:/mlflow
