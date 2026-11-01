@@ -221,3 +221,6 @@ __marimo__/
 
 data/
 .Ds_Store
+
+src/infra/mlflow/mlflow/
+mlruns/
