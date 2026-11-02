@@ -6,4 +6,5 @@ exec mlflow server \
   --backend-store-uri sqlite:////mlflow/mlflow.db \
   --artifacts-destination /mlflow/mlruns \
   --serve-artifacts \
-  --allowed-hosts '*'
+  --allowed-hosts '*' \
+  --cors-allowed-origins "${CORS_ALLOWED_ORIGINS}"
