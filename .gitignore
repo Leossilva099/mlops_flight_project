@@ -221,3 +221,8 @@ __marimo__/
 
 data/
 .Ds_Store
+
+#MLflow
+mlruns/
+mlartifacts/
+/src/training/mlruns/
