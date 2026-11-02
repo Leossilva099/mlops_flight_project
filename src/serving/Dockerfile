@@ -28,6 +28,13 @@ COPY app.py .
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 
+# MLflow's defaults (7 retries, exponential backoff) block startup for ~4 min
+# when the tracking server is unreachable. Fail fast instead; the app starts
+# without a model and POST /reload retries. Override with -e if needed.
+ENV MLFLOW_HTTP_REQUEST_MAX_RETRIES=2 \
+    MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR=1 \
+    MLFLOW_HTTP_REQUEST_TIMEOUT=20
+
 USER app
 EXPOSE 8080
 
