@@ -1,226 +1,202 @@
-"""End-to-end tests for the complete ML pipeline."""
+"""End-to-end tests against a running serving container.
+
+The tests only use HTTP, so they work against either mode:
+- SERVING_DUMMY_MODE=true: every label must be "on_time".
+- real model: labels must be valid and consistent, whatever their values.
+
+Configuration:
+- SERVING_BASE_URL     (default http://localhost:8080)
+- E2E_STARTUP_TIMEOUT  seconds to wait for /health (default 60)
+"""
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 import requests
-import json
-import time
 
+pytestmark = pytest.mark.e2e
 
-# Base URLs for services
-FLASK_BASE_URL = "http://localhost:8080"
-# MLflow is remote, not tested directly in E2E
+BASE_URL = os.getenv("SERVING_BASE_URL", "http://localhost:8080").rstrip("/")
+STARTUP_TIMEOUT = float(os.getenv("E2E_STARTUP_TIMEOUT", "60"))
+REQUEST_TIMEOUT = 120
+LABELS = {"on_time", "moderate_delay", "severe_delay"}
 
-
-def wait_for_service(url, timeout=30, interval=2):
-    """Wait for a service to be available."""
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        try:
-            response = requests.get(url, timeout=5)
-            if response.status_code == 200:
-                return True
-        except requests.exceptions.RequestException:
-            pass
-        time.sleep(interval)
-    return False
+# Pre-departure records taken from data/data.csv (ARR_DELAY removed).
+FLIGHTS = [
+    {
+        "YEAR": 2022, "QUARTER": 1, "MONTH": 1, "DAY_OF_MONTH": 4, "DAY_OF_WEEK": 2,
+        "FL_DATE": "2022-01-04", "OP_UNIQUE_CARRIER": "YX", "OP_CARRIER_AIRLINE_ID": 20452,
+        "OP_CARRIER": "YX", "TAIL_NUM": "N402YX", "OP_CARRIER_FL_NUM": 4880,
+        "ORIGIN_AIRPORT_ID": 10397, "ORIGIN_AIRPORT_SEQ_ID": 1039707, "ORIGIN_CITY_MARKET_ID": 30397,
+        "ORIGIN": "ATL", "ORIGIN_CITY_NAME": "Atlanta, GA", "ORIGIN_STATE_ABR": "GA",
+        "ORIGIN_STATE_FIPS": 13, "ORIGIN_STATE_NM": "Georgia", "ORIGIN_WAC": 34,
+        "DEST_AIRPORT_ID": 12953, "DEST_AIRPORT_SEQ_ID": 1295304, "DEST_CITY_MARKET_ID": 31703,
+        "DEST": "LGA", "DEST_CITY_NAME": "New York, NY", "DEST_STATE_ABR": "NY",
+        "DEST_STATE_FIPS": 36, "DEST_STATE_NM": "New York", "DEST_WAC": 22,
+        "CRS_DEP_TIME": 1439, "DEP_TIME_BLK": "1400-1459", "CRS_ARR_TIME": 1700,
+        "ARR_TIME_BLK": "1700-1759", "CRS_ELAPSED_TIME": 141.0, "DISTANCE": 762.0, "DISTANCE_GROUP": 4,
+    },
+    {
+        "YEAR": 2022, "QUARTER": 1, "MONTH": 1, "DAY_OF_MONTH": 1, "DAY_OF_WEEK": 6,
+        "FL_DATE": "2022-01-01", "OP_UNIQUE_CARRIER": "YX", "OP_CARRIER_AIRLINE_ID": 20452,
+        "OP_CARRIER": "YX", "TAIL_NUM": "N426YX", "OP_CARRIER_FL_NUM": 4886,
+        "ORIGIN_AIRPORT_ID": 12478, "ORIGIN_AIRPORT_SEQ_ID": 1247805, "ORIGIN_CITY_MARKET_ID": 31703,
+        "ORIGIN": "JFK", "ORIGIN_CITY_NAME": "New York, NY", "ORIGIN_STATE_ABR": "NY",
+        "ORIGIN_STATE_FIPS": 36, "ORIGIN_STATE_NM": "New York", "ORIGIN_WAC": 22,
+        "DEST_AIRPORT_ID": 14122, "DEST_AIRPORT_SEQ_ID": 1412202, "DEST_CITY_MARKET_ID": 30198,
+        "DEST": "PIT", "DEST_CITY_NAME": "Pittsburgh, PA", "DEST_STATE_ABR": "PA",
+        "DEST_STATE_FIPS": 42, "DEST_STATE_NM": "Pennsylvania", "DEST_WAC": 23,
+        "CRS_DEP_TIME": 1221, "DEP_TIME_BLK": "1200-1259", "CRS_ARR_TIME": 1404,
+        "ARR_TIME_BLK": "1400-1459", "CRS_ELAPSED_TIME": 103.0, "DISTANCE": 340.0, "DISTANCE_GROUP": 2,
+    },
+    {
+        "YEAR": 2022, "QUARTER": 1, "MONTH": 1, "DAY_OF_MONTH": 4, "DAY_OF_WEEK": 2,
+        "FL_DATE": "2022-01-04", "OP_UNIQUE_CARRIER": "YX", "OP_CARRIER_AIRLINE_ID": 20452,
+        "OP_CARRIER": "YX", "TAIL_NUM": "N446YX", "OP_CARRIER_FL_NUM": 4905,
+        "ORIGIN_AIRPORT_ID": 13930, "ORIGIN_AIRPORT_SEQ_ID": 1393007, "ORIGIN_CITY_MARKET_ID": 30977,
+        "ORIGIN": "ORD", "ORIGIN_CITY_NAME": "Chicago, IL", "ORIGIN_STATE_ABR": "IL",
+        "ORIGIN_STATE_FIPS": 17, "ORIGIN_STATE_NM": "Illinois", "ORIGIN_WAC": 41,
+        "DEST_AIRPORT_ID": 12339, "DEST_AIRPORT_SEQ_ID": 1233904, "DEST_CITY_MARKET_ID": 32337,
+        "DEST": "IND", "DEST_CITY_NAME": "Indianapolis, IN", "DEST_STATE_ABR": "IN",
+        "DEST_STATE_FIPS": 18, "DEST_STATE_NM": "Indiana", "DEST_WAC": 42,
+        "CRS_DEP_TIME": 1715, "DEP_TIME_BLK": "1700-1759", "CRS_ARR_TIME": 1921,
+        "ARR_TIME_BLK": "1900-1959", "CRS_ELAPSED_TIME": 66.0, "DISTANCE": 177.0, "DISTANCE_GROUP": 1,
+    },
+]
 
 
 @pytest.fixture(scope="module", autouse=True)
-def wait_for_services():
-    """Wait for Flask service to be ready before running tests."""
-    print("\nWaiting for Flask service to be ready...")
-    
-    # Wait for Flask app
-    flask_ready = wait_for_service(f"{FLASK_BASE_URL}/health")
-    if not flask_ready:
-        pytest.skip("Flask service not available")
-    
-    print("Flask service ready! (Using remote MLflow)")
-
-
-def test_flask_health():
-    """Test that Flask API is healthy."""
-    response = requests.get(f"{FLASK_BASE_URL}/health")
-    assert response.status_code == 200
-    data = response.json()
-    assert data['status'] == 'healthy'
-
-
-def test_flask_model_loaded():
-    """Test that Flask API has a model loaded."""
-    response = requests.get(f"{FLASK_BASE_URL}/health")
-    data = response.json()
-    
-    # If model is not loaded, try to reload it
-    if not data.get('model_loaded', False):
-        reload_response = requests.get(f"{FLASK_BASE_URL}/reload")
-        assert reload_response.status_code == 200
-        
-        # Check again
-        response = requests.get(f"{FLASK_BASE_URL}/health")
-        data = response.json()
-    
-    assert data['model_loaded'] is True, "Model should be loaded"
-
-
-def test_prediction_single_sample():
-    """Test prediction with a single iris sample."""
-    # Ensure model is loaded
-    health_response = requests.get(f"{FLASK_BASE_URL}/health")
-    health_data = health_response.json()
-    
-    if not health_data.get('model_loaded', False):
-        requests.get(f"{FLASK_BASE_URL}/reload")
-        time.sleep(2)
-    
-    # Make prediction
-    payload = {
-        "data": [[5.1, 3.5, 1.4, 0.2]],
-        "columns": ["sepal_length", "sepal_width", "petal_length", "petal_width"]
-    }
-    
-    response = requests.post(
-        f"{FLASK_BASE_URL}/predict",
-        json=payload,
-        headers={"Content-Type": "application/json"}
+def health():
+    """Wait for the service; fail (never skip) if it does not come up in time."""
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    last_error = "no response"
+    while time.monotonic() < deadline:
+        try:
+            response = requests.get(f"{BASE_URL}/health", timeout=5)
+            if response.status_code == 200:
+                return response.json()
+            last_error = f"HTTP {response.status_code}: {response.text[:200]}"
+        except requests.RequestException as exc:
+            last_error = str(exc)
+        time.sleep(1)
+    pytest.fail(
+        f"Service at {BASE_URL} not healthy after {STARTUP_TIMEOUT:.0f}s ({last_error})",
+        pytrace=False,
     )
-    
-    assert response.status_code == 200
-    data = response.json()
-    assert 'predictions' in data
-    assert len(data['predictions']) == 1
-    assert data['predictions'][0] in [0, 1, 2]  # Valid iris class
 
 
-def test_prediction_multiple_samples():
-    """Test prediction with multiple iris samples."""
-    # Ensure model is loaded
-    health_response = requests.get(f"{FLASK_BASE_URL}/health")
-    health_data = health_response.json()
-    
-    if not health_data.get('model_loaded', False):
-        requests.get(f"{FLASK_BASE_URL}/reload")
-        time.sleep(2)
-    
-    # Make prediction with 3 samples (one from each iris class typically)
-    payload = {
-        "data": [
-            [5.1, 3.5, 1.4, 0.2],  # Likely setosa (class 0)
-            [6.2, 2.9, 4.3, 1.3],  # Likely versicolor (class 1)
-            [7.3, 3.0, 6.3, 1.8]   # Likely virginica (class 2)
-        ],
-        "columns": ["sepal_length", "sepal_width", "petal_length", "petal_width"]
-    }
-    
+@pytest.fixture(scope="module")
+def dummy(health):
+    return health["mode"] == "dummy"
+
+
+def classify(instances):
+    return requests.post(f"{BASE_URL}/classify", json={"instances": instances}, timeout=REQUEST_TIMEOUT)
+
+
+def labels_for(instances):
+    response = classify(instances)
+    assert response.status_code == 200, response.text[:500]
+    labels = response.json()["classifications"]
+    assert len(labels) == len(instances)
+    assert set(labels) <= LABELS, f"unexpected labels: {set(labels) - LABELS}"
+    return labels
+
+
+# --- Service state ----------------------------------------------------------
+
+def test_health(health):
+    assert health["status"] == "healthy"
+    assert health["mode"] in {"dummy", "mlflow"}
+
+
+def test_model_is_loaded(health):
+    # No automatic /reload here: a model that failed to load at startup is a
+    # deployment failure and must show up as one.
+    assert health["model_loaded"] is True, "Model failed to load at startup; see the container logs"
+
+
+def test_model_info(dummy):
+    response = requests.get(f"{BASE_URL}/model-info", timeout=REQUEST_TIMEOUT)
+    assert response.status_code == 200, response.text[:500]
+    info = response.json()
+    assert info["model_name"] and info["alias"]
+    if not dummy:
+        assert info["version"] and info["run_id"]
+
+
+# --- /classify ---------------------------------------------------------------
+
+def test_classify_batch(dummy):
+    labels = labels_for(FLIGHTS)
+    if dummy:
+        assert labels == ["on_time"] * len(FLIGHTS)
+
+
+def test_classify_preserves_order():
+    # Each record classified alone must get the same label it gets in a batch,
+    # whatever its position. Works for any deterministic model.
+    batch = FLIGHTS + FLIGHTS[::-1]
+    singles = {i: labels_for([flight])[0] for i, flight in enumerate(FLIGHTS)}
+    expected = [singles[i] for i in range(len(FLIGHTS))] + [singles[i] for i in reversed(range(len(FLIGHTS)))]
+    assert labels_for(batch) == expected
+
+
+def test_large_batch_spans_several_chunks(dummy):
+    # More records than the default PREDICT_CHUNK_SIZE (10,000).
+    count = 12_001
+    batch = [FLIGHTS[i % len(FLIGHTS)] for i in range(count)]
+    labels = labels_for(batch)
+    singles = [labels_for([flight])[0] for flight in FLIGHTS]
+    assert labels == [singles[i % len(FLIGHTS)] for i in range(count)]
+    if dummy:
+        assert set(labels) == {"on_time"}
+
+
+def test_bad_records_do_not_reject_the_batch():
+    unseen = {**FLIGHTS[0], "ORIGIN": "ZZZ", "OP_UNIQUE_CARRIER": "Q9", "DEST_CITY_NAME": "Nowhere"}
+    wrong_types = {**FLIGHTS[1], "DISTANCE": "far", "CRS_DEP_TIME": None, "MONTH": [1], "EXTRA_FIELD": 1}
+    instances = [FLIGHTS[2], unseen, wrong_types, {}, "not a record", None, 7, FLIGHTS[0]]
+    labels = labels_for(instances)
+    assert labels[0] == labels_for([FLIGHTS[2]])[0]
+    assert labels[-1] == labels_for([FLIGHTS[0]])[0]
+
+
+@pytest.mark.parametrize("body", [
+    "{not json",
+    "{}",
+    '{"instances": null}',
+    '{"instances": "abc"}',
+    '{"instances": {"ORIGIN": "ATL"}}',
+    '{"instances": []}',
+], ids=["malformed", "missing", "null", "string", "object", "empty"])
+def test_malformed_requests_return_422(body):
     response = requests.post(
-        f"{FLASK_BASE_URL}/predict",
-        json=payload,
-        headers={"Content-Type": "application/json"}
+        f"{BASE_URL}/classify", data=body,
+        headers={"Content-Type": "application/json"}, timeout=REQUEST_TIMEOUT,
     )
-    
-    assert response.status_code == 200
-    data = response.json()
-    assert 'predictions' in data
-    assert len(data['predictions']) == 3
-    
-    # All predictions should be valid iris classes
-    for pred in data['predictions']:
-        assert pred in [0, 1, 2]
+    assert response.status_code == 422
+    assert response.json()["detail"]
 
 
-def test_prediction_without_model():
-    """Test that prediction fails gracefully when model is not loaded."""
-    # This test assumes we can manipulate the model state, which we can't in e2e
-    # So we'll just verify the error handling works when service is down
-    pass
-
-
-def test_model_reload():
-    """Test that model can be reloaded."""
-    response = requests.get(f"{FLASK_BASE_URL}/reload")
-    assert response.status_code == 200
-    data = response.json()
-    assert 'message' in data or 'error' in data
-    
-    # Verify model is loaded after reload
-    health_response = requests.get(f"{FLASK_BASE_URL}/health")
-    health_data = health_response.json()
-    assert health_data['model_loaded'] is True
-
-
-def test_prediction_accuracy():
-    """Test that predictions are reasonable for known samples."""
-    # Ensure model is loaded
-    health_response = requests.get(f"{FLASK_BASE_URL}/health")
-    health_data = health_response.json()
-    
-    if not health_data.get('model_loaded', False):
-        requests.get(f"{FLASK_BASE_URL}/reload")
-        time.sleep(2)
-    
-    # Test with a typical setosa sample (should predict class 0)
-    setosa_payload = {
-        "data": [[5.0, 3.4, 1.5, 0.2]],
-        "columns": ["sepal_length", "sepal_width", "petal_length", "petal_width"]
-    }
-    
-    response = requests.post(
-        f"{FLASK_BASE_URL}/predict",
-        json=setosa_payload,
-        headers={"Content-Type": "application/json"}
-    )
-    
-    assert response.status_code == 200
-    data = response.json()
-    # For a typical setosa sample, we expect class 0
-    assert data['predictions'][0] == 0, "Setosa sample should be classified as class 0"
-
-
-def test_api_error_handling():
-    """Test API error handling with invalid input."""
-    # Test with missing columns
-    invalid_payload = {
-        "data": [[5.1, 3.5, 1.4, 0.2]]
-        # Missing 'columns' key
-    }
-    
-    response = requests.post(
-        f"{FLASK_BASE_URL}/predict",
-        json=invalid_payload,
-        headers={"Content-Type": "application/json"}
-    )
-    
-    # Should fail with 400 or 500
-    assert response.status_code in [400, 500]
-
-
-def test_concurrent_predictions():
-    """Test that API can handle concurrent prediction requests."""
-    # Ensure model is loaded
-    health_response = requests.get(f"{FLASK_BASE_URL}/health")
-    health_data = health_response.json()
-    
-    if not health_data.get('model_loaded', False):
-        requests.get(f"{FLASK_BASE_URL}/reload")
-        time.sleep(2)
-    
-    payload = {
-        "data": [[5.1, 3.5, 1.4, 0.2]],
-        "columns": ["sepal_length", "sepal_width", "petal_length", "petal_width"]
-    }
-    
-    # Make multiple requests quickly
-    responses = []
-    for _ in range(5):
-        response = requests.post(
-            f"{FLASK_BASE_URL}/predict",
-            json=payload,
-            headers={"Content-Type": "application/json"}
-        )
-        responses.append(response)
-    
-    # All should succeed
+def test_concurrent_requests():
+    expected = labels_for(FLIGHTS)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        responses = list(pool.map(lambda _: classify(FLIGHTS), range(32)))
     for response in responses:
-        assert response.status_code == 200
-        data = response.json()
-        assert 'predictions' in data
+        assert response.status_code == 200, response.text[:500]
+        assert response.json()["classifications"] == expected
 
+
+# --- /reload -----------------------------------------------------------------
+
+def test_reload_requires_post():
+    assert requests.get(f"{BASE_URL}/reload", timeout=REQUEST_TIMEOUT).status_code == 405
+
+
+def test_reload_keeps_service_working():
+    response = requests.post(f"{BASE_URL}/reload", timeout=REQUEST_TIMEOUT)
+    assert response.status_code == 200, response.text[:500]
+    assert requests.get(f"{BASE_URL}/health", timeout=10).json()["model_loaded"] is True
+    labels_for(FLIGHTS)

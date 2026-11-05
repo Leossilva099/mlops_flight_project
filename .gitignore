@@ -226,3 +226,9 @@ data/
 mlruns/
 mlartifacts/
 /src/training/mlruns/
+
+# DVC files
+.dvc/
+
+# a file i used to download data
+download_data.ipynb
