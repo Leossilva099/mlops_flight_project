@@ -2,6 +2,7 @@
 import os
 import platform
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -22,6 +23,9 @@ import matplotlib
 matplotlib.use('Agg')  # Use non-interactive backend for CI
 import matplotlib.pyplot as plt
 import lightgbm as lgb
+import mlflow.pyfunc
+
+from flight_model import CATEGORICAL_COLS, CLASS_NAMES, MODEL_FEATURES, FlightDelayModel
 
 
 COMMIT_SHA = os.getenv('COMMIT_SHA')
@@ -36,15 +40,12 @@ EXP_NAME = os.getenv('MLFLOW_EXPERIMENT_NAME')
 if not EXP_NAME:
     raise EnvironmentError("Missing required env var: MLFLOW_EXPERIMENT_NAME")
 
-DEFAULT_CSV_PATH = Path(__file__).resolve().parents[2] / "data" / "features.csv"
-FEATURES_CSV_PATH = os.getenv("FEATURES_CSV_PATH", str(DEFAULT_CSV_PATH))
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# Output of src/preprocessing/data_preprocessing.py (mounted at /app/data in the training container).
+FEATURES_PARQUET_PATH = os.getenv("FEATURES_PARQUET_PATH", str(PROJECT_ROOT / "data" / "train_flights.parquet"))
 SAMPLE_FRAC = float(os.getenv("SAMPLE_FRAC", "0.10"))
 
-TARGET = "ARR_DELAY"
-
-# Delay classes derived from ARR_DELAY (minutes): on_time < 15, moderate 15-59, severe >= 60.
-CLASS_NAMES = ["on_time", "moderate", "severe"]
-DELAY_BINS = (15, 60)
+TARGET = "ARR_DELAY_SEVERITY"  # on_time < 15 min, moderate_delay 15-59, severe_delay >= 60 (built by preprocessing)
 
 # Balancing of the TRAINING set only (2022); the 2023 test set is never touched.
 #   BALANCE_STRATEGY: "undersample" (default) | "none"
@@ -59,47 +60,14 @@ CLASS_WEIGHT = None if _cw == "none" else _cw
 RANDOM_STATE = 42
 
 
-def delay_class(delay):
-    """Map ARR_DELAY minutes to class ids 0/1/2 (left-closed: 15 -> moderate, 60 -> severe)."""
-    return np.digitize(np.asarray(delay, dtype="float64"), DELAY_BINS)
+def label_codes(labels):
+    """Map label strings to class ids 0/1/2 following CLASS_NAMES."""
+    return pd.Categorical(labels, categories=CLASS_NAMES).codes.astype("int64")
 
 
 def resolve_tracking_uri():
     """MLFLOW_TRACKING_URI (the VM, from .env) or, if unset, the repo-root ./mlruns."""
     return os.getenv("MLFLOW_TRACKING_URI") or (Path(__file__).resolve().parents[2] / "mlruns").as_uri()
-
-# Baseline: raw columns only, no feature engineering (that's being built separately).
-# Numeric/ID columns kept as-is; string duplicates of the same information
-# (city names, state names, tail number, time blocks, raw FL_DATE) are dropped.
-USECOLS = [
-    "YEAR", "QUARTER", "MONTH", "DAY_OF_MONTH", "DAY_OF_WEEK",
-    "OP_CARRIER_AIRLINE_ID", "OP_CARRIER_FL_NUM",
-    "ORIGIN_AIRPORT_ID", "ORIGIN_CITY_MARKET_ID", "ORIGIN_STATE_FIPS", "ORIGIN_WAC",
-    "DEST_AIRPORT_ID", "DEST_CITY_MARKET_ID", "DEST_STATE_FIPS", "DEST_WAC",
-    "CRS_DEP_TIME", "CRS_ARR_TIME", "CRS_ELAPSED_TIME", "DISTANCE", "DISTANCE_GROUP",
-    TARGET,
-]
-
-DTYPES = {
-    "YEAR": "int16", "QUARTER": "int8", "MONTH": "int8",
-    "DAY_OF_MONTH": "int8", "DAY_OF_WEEK": "int8",
-    "OP_CARRIER_AIRLINE_ID": "int32", "OP_CARRIER_FL_NUM": "int32",
-    "ORIGIN_AIRPORT_ID": "int32", "ORIGIN_CITY_MARKET_ID": "int32",
-    "ORIGIN_STATE_FIPS": "int16", "ORIGIN_WAC": "int16",
-    "DEST_AIRPORT_ID": "int32", "DEST_CITY_MARKET_ID": "int32",
-    "DEST_STATE_FIPS": "int16", "DEST_WAC": "int16",
-    "CRS_DEP_TIME": "int16", "CRS_ARR_TIME": "int16",
-    "CRS_ELAPSED_TIME": "float32", "DISTANCE": "float32",
-    "DISTANCE_GROUP": "int8", TARGET: "float32",
-}
-
-# Already-numeric ID columns to treat as native LightGBM categoricals.
-CATEGORICAL_COLS = [
-    "OP_CARRIER_AIRLINE_ID", "ORIGIN_AIRPORT_ID", "ORIGIN_CITY_MARKET_ID",
-    "ORIGIN_STATE_FIPS", "ORIGIN_WAC",
-    "DEST_AIRPORT_ID", "DEST_CITY_MARKET_ID", "DEST_STATE_FIPS", "DEST_WAC",
-    "DISTANCE_GROUP",
-]
 
 # Hyperparameter sweep: 3 combinations of n_estimators, num_leaves, learning_rate.
 #Experiments setup to run in CI
@@ -111,21 +79,18 @@ HYPERPARAMS = [
 
 
 def load_flight_data():
-    """Load features.csv in chunks, sampling a fraction of each chunk.
-
-    The file is not shuffled (consecutive rows are the same flight/route),
-    so sampling must happen per-chunk before concatenation rather than via
-    nrows/head, or the sample would be biased toward a few routes/dates.
-    """
-    chunks = []
-    for chunk in pd.read_csv(
-        FEATURES_CSV_PATH, usecols=USECOLS, dtype=DTYPES, chunksize=1_000_000
-    ):
-        if SAMPLE_FRAC < 1.0:
-            chunk = chunk.sample(frac=SAMPLE_FRAC, random_state=42)
-        chunks.append(chunk)
-    df = pd.concat(chunks, ignore_index=True)
-    return df.dropna(subset=[TARGET])
+    """Load the preprocessed parquet (built from data.csv if missing), sampling SAMPLE_FRAC per year."""
+    path = Path(FEATURES_PARQUET_PATH)
+    if not path.exists():
+        sys.path.insert(0, str(PROJECT_ROOT / "src" / "preprocessing"))
+        from data_preprocessing import process_data  # needs pyarrow + eda.data_utils
+        process_data(output_path=path)
+    df = pd.read_parquet(path, columns=MODEL_FEATURES + ["YEAR", TARGET])
+    if SAMPLE_FRAC < 1.0:
+        df = df.groupby("YEAR", group_keys=False).sample(frac=SAMPLE_FRAC, random_state=RANDOM_STATE)
+    for col in CATEGORICAL_COLS:
+        df[col] = df[col].astype("category")
+    return df.reset_index(drop=True)
 
 
 def balance_indices(y, ratio=1.0, seed=RANDOM_STATE):
@@ -312,20 +277,17 @@ def train_model():
     mlflow.enable_system_metrics_logging()
     print(f"MLflow tracking URI: {mlflow_uri}")
 
-    print(f"Loading {FEATURES_CSV_PATH} (sample_frac={SAMPLE_FRAC})...")
+    print(f"Loading {FEATURES_PARQUET_PATH} (sample_frac={SAMPLE_FRAC})...")
     df = load_flight_data()
-
-    # Dense-code the categorical ID columns (airport/carrier IDs aren't
-    # consecutive) so LightGBM doesn't warn about sparse category codes.
-    for col in CATEGORICAL_COLS:
-        df[col] = pd.factorize(df[col])[0].astype("int32")
+    # Categories seen in training: the served model maps anything else to NaN.
+    categories = {c: df[c].cat.categories.tolist() for c in CATEGORICAL_COLS}
 
     train_df = df[df["YEAR"] == 2022].drop(columns=["YEAR"])
     test_df = df[df["YEAR"] == 2023].drop(columns=["YEAR"])
 
     feature_cols = [c for c in train_df.columns if c != TARGET]
-    X_train, y_train = train_df[feature_cols], delay_class(train_df[TARGET])
-    X_test, y_test = test_df[feature_cols], delay_class(test_df[TARGET])
+    X_train, y_train = train_df[feature_cols], label_codes(train_df[TARGET])
+    X_test, y_test = test_df[feature_cols], label_codes(test_df[TARGET])
 
     # Original (pre-balancing) training distribution: used for the baseline.
     train_frac, test_frac = class_fractions(y_train), class_fractions(y_test)
@@ -359,7 +321,6 @@ def train_model():
         "model_type": "lightgbm",
         "target": TARGET,
         "classes": ",".join(CLASS_NAMES),
-        "delay_bins": str(DELAY_BINS),
         "train_year": "2022",
         "test_year": "2023",
         "commit_sha": COMMIT_SHA,
@@ -387,7 +348,7 @@ def train_model():
         mlflow.set_tag("run_type", "sweep")
         mlflow.log_params({
             "sample_frac": SAMPLE_FRAC,
-            "features_csv_path": FEATURES_CSV_PATH,
+            "features_parquet_path": FEATURES_PARQUET_PATH,
             "class_weight": CLASS_WEIGHT,
             "balance_strategy": BALANCE_STRATEGY,
             "undersample_ratio": UNDERSAMPLE_RATIO,
@@ -414,7 +375,7 @@ def train_model():
                     "balance_strategy": BALANCE_STRATEGY,
                     "undersample_ratio": UNDERSAMPLE_RATIO,
                     "sample_frac": SAMPLE_FRAC,
-                    "features_csv_path": FEATURES_CSV_PATH,
+                    "features_parquet_path": FEATURES_PARQUET_PATH,
                     "n_train_original": n_train_original,
                     "n_train": len(X_train),
                     "n_test": len(X_test),
@@ -464,12 +425,12 @@ def train_model():
 
                 log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, train_frac, train_bal_frac, feature_cols)
 
-                signature = mlflow.models.infer_signature(X_train.head(1000), model.predict(X_train.head(1000)))
-                mlflow.lightgbm.log_model(
-                    model,
+                # Serving contract: raw BTS columns in, label strings out. No signature on purpose:
+                # the API sends ~35 raw columns and any of them may be NaN/missing.
+                mlflow.pyfunc.log_model(
                     name="model",
-                    signature=signature,
-                    input_example=X_train.head(5),
+                    python_model=FlightDelayModel(model, categories),
+                    code_paths=[str(Path(__file__).with_name("flight_model.py"))],
                 )
 
                 sweep_rows.append({
