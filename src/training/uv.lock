@@ -801,13 +801,13 @@ name = "laia-tutorial"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "flask" },
     { name = "joblib" },
     { name = "lightgbm" },
     { name = "matplotlib" },
     { name = "mlflow" },
     { name = "pandas" },
     { name = "psutil" },
+    { name = "pyarrow" },
     { name = "pytest" },
     { name = "requests" },
     { name = "scikit-learn" },
@@ -815,13 +815,13 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "flask", specifier = ">=3.0.0" },
     { name = "joblib", specifier = ">=1.5.2" },
     { name = "lightgbm", specifier = ">=4.7.0" },
     { name = "matplotlib", specifier = ">=3.10.7" },
     { name = "mlflow", specifier = ">=3.4.0" },
     { name = "pandas", specifier = ">=2.0.0" },
     { name = "psutil", specifier = ">=5.9.0" },
+    { name = "pyarrow", specifier = ">=15.0.0" },
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "requests", specifier = ">=2.31.0" },
     { name = "scikit-learn", specifier = ">=1.7.2" },
