@@ -41,11 +41,13 @@ jobs:
       - name: Stop old production container
         run: docker rm -f serving-prod || true
 
+      # Dummy mode until the flight model is integrated
       - name: Start production container
         env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
           MODEL_ALIAS: production
+          SERVING_DUMMY_MODE: "true"
         run: |
           docker run -d \
             --name serving-prod \
@@ -56,6 +58,7 @@ jobs:
             -e MLFLOW_TRACKING_PASSWORD \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
+            -e SERVING_DUMMY_MODE \
             ${{ env.IMAGE_PREFIX }}/serving:production
 
       # Remove old, unused images to save disk space on the VM

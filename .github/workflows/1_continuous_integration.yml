@@ -28,9 +28,10 @@ jobs:
         with: { python-version: '3.13' }
       - run: pip install uv
       - run: uv sync
-      - run: uv run pytest src/tests/test_api.py -v
+      - run: uv sync --project src/serving
+      - run: uv run --project src/serving pytest src/tests/test_api.py -v
       - run: uv run pytest src/tests/test_train.py -v
-
+      
   build-images:
     # Passed tests, now build docker images for training and serving
     runs-on: ubuntu-latest
@@ -55,8 +56,8 @@ jobs:
       - name: Build serving image
         uses: docker/build-push-action@v5
         with:
-          context: .
-          file: ./src/serving/Dockerfile.flask
+          context: ./src/serving
+          file: ./src/serving/Dockerfile
           platforms: linux/amd64
           push: false
           tags: serving:${{ github.sha }}

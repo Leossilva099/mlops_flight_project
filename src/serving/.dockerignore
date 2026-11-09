@@ -1,0 +1,8 @@
+# The Dockerfile copies only the files it needs; this keeps the build context
+# small (the local .venv alone is over 1 GB).
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+Dockerfile
+.dockerignore
