@@ -482,16 +482,11 @@ def train_model():
 
         client.set_registered_model_alias(
             name=MODEL_NAME,
-            alias="staging",
-            version=registered_model.version,
-        )
-        client.set_registered_model_alias(
-            name=MODEL_NAME,
             alias=COMMIT_SHA,
             version=registered_model.version,
         )
 
-        print(f"✓ Model version {registered_model.version} promoted to staging")
+        print(f"✓ Model version {registered_model.version}  registeres with allias {COMMIT_SHA}")
 
     except Exception as e:
         print(f"ERROR: Failed to register/promote model: {e}")
