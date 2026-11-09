@@ -1,8 +1,8 @@
 [project]
-name = "laia-tutorial"
+name = "mlops-flight-project"
 version = "0.1.0"
-description = "Add your description here"
-requires-python = ">=3.13"
+description = "Flight delay severity prediction - MLOps pipeline"
+requires-python = "==3.13.*"
 dependencies = [
     "joblib>=1.5.2",
     "matplotlib>=3.10.7",
@@ -10,6 +10,7 @@ dependencies = [
     "scikit-learn>=1.7.2",
     "flask>=3.0.0",
     "pandas>=2.0.0",
+    "pyarrow>=15.0.0",
     "pytest>=8.0.0",
     "requests>=2.31.0",
 ]
