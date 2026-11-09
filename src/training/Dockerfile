@@ -19,7 +19,7 @@ RUN pip install uv
 WORKDIR /app
 
 # ---- Copy dependency files ----
-COPY training/ .
+COPY src/training/ .
 
 # ---- Install dependencies (same as CI) ----
 RUN uv sync --frozen

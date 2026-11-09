@@ -20,14 +20,16 @@ env:
 jobs:
   test-unit:
     runs-on: ubuntu-latest
+    env:
+      MLFLOW_TRACKING_URI: file:///tmp/mlruns
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.13' }
       - run: pip install uv
       - run: uv sync
-      - run: uv run pytest tests/test_api.py -v
-      - run: uv run pytest tests/test_train.py -v
+      - run: uv run pytest src/tests/test_api.py -v
+      - run: uv run pytest src/tests/test_train.py -v
 
   build-images:
     # Passed tests, now build docker images for training and serving
@@ -42,7 +44,7 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          file: ./training/Dockerfile
+          file: ./src/training/Dockerfile
           platforms: linux/amd64
           push: false
           tags: training:${{ github.sha }}
@@ -54,7 +56,7 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          file: ./serving/Dockerfile.flask
+          file: ./src/serving/Dockerfile.flask
           platforms: linux/amd64
           push: false
           tags: serving:${{ github.sha }}
@@ -69,17 +71,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+
+      - name: Set lowercase image prefix
+        run: echo "IMAGE_PREFIX=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
+
       # Tag training image with current commit sha
       # This image will not be used anymore, thus will not be promoted to staging or production so it is linked only to the commit
       # Push training image to repository
       - name: Push training image
         run: |
-          docker tag training:${{ github.sha }} ${{ env.REGISTRY }}/${{ github.repository }}/training:${{ github.sha }}
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/training:${{ github.sha }}
+          docker tag training:${{ github.sha }} ${{ env.IMAGE_PREFIX }}/training:${{ github.sha }}
+          docker push ${{ env.IMAGE_PREFIX }}/training:${{ github.sha }}
 
       # Tag serving image with commit sha; this image will be used for further testing in the following workflows
       # Push serving image to repository
       - name: Push serving staging image
         run: |
-          docker tag serving:${{ github.sha }} ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.sha }}
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.sha }}
+          docker tag serving:${{ github.sha }} ${{ env.IMAGE_PREFIX }}/serving:${{ github.sha }}
+          docker push ${{ env.IMAGE_PREFIX }}/serving:${{ github.sha }}
