@@ -15,7 +15,7 @@ LABEL_BY_ORIGIN = {"CMH": "on_time", "ORD": "moderate_delay", "JFK": "severe_del
 
 
 def flight(**overrides):
-    """A pre-departure BTS record (first row of data/data.csv)."""
+    """A pre-departure BTS record (first row of data/features.csv)."""
     record = {
         "YEAR": 2022, "QUARTER": 1, "MONTH": 1, "DAY_OF_MONTH": 14, "DAY_OF_WEEK": 5,
         "FL_DATE": "2022-01-14", "OP_UNIQUE_CARRIER": "YX", "OP_CARRIER_AIRLINE_ID": 20452,

@@ -232,3 +232,5 @@ mlartifacts/
 
 # a file i used to download data
 download_data.ipynb
+src/infra/mlflow/mlflow/
+mlruns/

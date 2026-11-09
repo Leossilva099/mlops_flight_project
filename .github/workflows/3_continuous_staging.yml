@@ -4,10 +4,11 @@ run-name: "${{ github.workflow }}"
 permissions: write-all
 
 on:
-  # Runs when the previous stage finished
+  # Runs when CD finishes on main
   workflow_run:
     workflows: ["2 - Continuous Delivery"]
     types: [completed]
+    branches: [main]
 
   workflow_dispatch:
 
@@ -19,68 +20,74 @@ env:
 
 jobs:
   stage-tests:
-    # Run only if previous stage finished successfully
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
+    # Run when triggered manually, or when CD finished successfully
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # Runs on VM1: it can reach the MLflow server
+    runs-on: [self-hosted, vm1]
 
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.13' }
-      - run: pip install uv
 
-      # Log in to GitHub Container Registry (GHCR)
-      # We will get the serving image with tag staging from here to validate
+      # Installs uv; uv downloads Python 3.13 itself
+      - uses: astral-sh/setup-uv@v6
+
       - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+      # GHCR requires lowercase image names
+      - name: Set lowercase image prefix
+        run: echo "IMAGE_PREFIX=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
 
-      - name: Start serving container
+      # Remove leftovers from previous runs
+      - name: Clean up old staging container
+        run: docker rm -f serving-staging || true
+
+      # Start the staging image (dummy mode until the flight model is integrated)
+      - run: docker pull ${{ env.IMAGE_PREFIX }}/serving:staging
+      - name: Start staging container
         env:
-          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
-          MODEL_ALIAS: ${{ github.sha }}
-          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+          MODEL_ALIAS: staging
+          SERVING_DUMMY_MODE: "true"
         run: |
           docker run -d \
-            --name serving-app \
+            --name serving-staging \
             -p 8080:8080 \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
-          
-          # Wait for Flask to be ready
-          sleep 10
+            -e SERVING_DUMMY_MODE \
+            ${{ env.IMAGE_PREFIX }}/serving:staging
 
-      # Here we are just running the same E2E tests, but in real systems we would run
-      # the system in a preproduction environment, that would manually or automatically
-      # apply  A/B testing, shadow testing and other approaches to measure
-      # and validate the performance of the model before moving to production
-      - run: uv run pytest tests/test_e2e.py -v
+      # E2E tests wait for /health themselves
+      - name: Run E2E tests on staging
+        run: uv run --project src/serving pytest src/tests/test_e2e.py -v
 
-      # When reaching the stage both the serving and the model will have passed
-      # the necessary tests and we promote to production
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs serving-staging || true
+
+      # Promote model and image to production
       - name: Promote model to production
         env:
-          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
           FROM_ALIAS: staging
           TO_ALIAS: production
-        run: uv run python model-promotion/promote_model.py
+        run: uv run python src/model-promotion/promote_model.py
 
-      # Tag the serving image with production tag
-      # This is the image that will be used to deploy the system
-      - name: Push production container tag
+      - name: Push serving production image
         run: |
-          docker tag ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging \
-                     ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
+          docker tag ${{ env.IMAGE_PREFIX }}/serving:staging ${{ env.IMAGE_PREFIX }}/serving:production
+          docker push ${{ env.IMAGE_PREFIX }}/serving:production
+
+      # Always remove the staging container
+      - name: Remove staging container
+        if: always()
+        run: docker rm -f serving-staging || true

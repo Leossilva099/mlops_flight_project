@@ -22,7 +22,7 @@ STARTUP_TIMEOUT = float(os.getenv("E2E_STARTUP_TIMEOUT", "60"))
 REQUEST_TIMEOUT = 120
 LABELS = {"on_time", "moderate_delay", "severe_delay"}
 
-# Pre-departure records taken from data/data.csv (ARR_DELAY removed).
+# Pre-departure records taken from data/features.csv (ARR_DELAY removed).
 FLIGHTS = [
     {
         "YEAR": 2022, "QUARTER": 1, "MONTH": 1, "DAY_OF_MONTH": 4, "DAY_OF_WEEK": 2,

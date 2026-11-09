@@ -4,59 +4,64 @@ run-name: "${{ github.workflow }}"
 permissions: write-all
 
 on:
-  # Runs when the previous stage finished
+  # Runs when staging finishes on main
   workflow_run:
     workflows: ["3 - Continuous Staging"]
     types: [completed]
+    branches: [main]
 
   workflow_dispatch:
 
 env:
   REGISTRY: ${{ vars.REGISTRY }}
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
-  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
 
 jobs:
   deploy-prod:
-    # Run only if previous stage finished successfully
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
+    # Run when triggered manually, or when staging finished successfully
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # Production runs on VM2 and stays up after the job ends
+    runs-on: [self-hosted, vm2]
 
     steps:
-      - uses: actions/checkout@v4
-
-      # Here we are just loging in to GHCR and pulling the serving image with production tag and running it
-      # In a real setup the deployment can be made in several ways, depending on the automation,
-      # purpose, and infra. Some examples:
-      # - We can connect through ssh and update the env
-      # - if we have orchestrators we can send/define/update the new versions to where the system is watching
-      # - the system itself might be monitoring repos and update when the new versions are pushed
-      # Also, in real setups the infra will be decoupled from the models. Here everything moves forward together
-      # but if we only change the model it is not necessary to redeploy the infrascruture. Serving frameworks
-      # such as TF serving can manage model A/B testing, rollout, rollback, ...
       - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
-      - run: docker stop serving-app || true
-      - run: docker rm serving-app || true
+      # GHCR requires lowercase image names
+      - name: Set lowercase image prefix
+        run: echo "IMAGE_PREFIX=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
 
-      - name: Run production
+      - run: docker pull ${{ env.IMAGE_PREFIX }}/serving:production
+
+      # Replace the running production container
+      - name: Stop old production container
+        run: docker rm -f serving-prod || true
+
+      # Dummy mode until the flight model is integrated
+      - name: Start production container
         env:
-          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
-          MODEL_ALIAS: ${{ github.sha }}
-          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+          MODEL_ALIAS: production
+          SERVING_DUMMY_MODE: "true"
         run: |
-          docker run -d --name serving-app -p 9000:8080 \
+          docker run -d \
+            --name serving-prod \
+            --restart unless-stopped \
+            -p 9000:8080 \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \
             -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-          ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
+            -e SERVING_DUMMY_MODE \
+            ${{ env.IMAGE_PREFIX }}/serving:production
+
+      # Remove old, unused images to save disk space on the VM
+      - name: Clean up old images
+        if: always()
+        run: docker image prune -f
