@@ -61,6 +61,7 @@ jobs:
           COMMIT_SHA: ${{ env.SHA }}
         run: |
           docker run --rm \
+            -v ${{ vars.TRAIN_DATA_DIR }}:/app/data \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \
@@ -76,7 +77,7 @@ jobs:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
           MODEL_ALIAS: ${{ env.SHA }}
-          SERVING_DUMMY_MODE: "true"
+          SERVING_DUMMY_MODE: "false"
         run: |
           docker run -d \
             --name serving-test \

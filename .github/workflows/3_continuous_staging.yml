@@ -52,7 +52,7 @@ jobs:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
           MODEL_ALIAS: staging
-          SERVING_DUMMY_MODE: "true"
+          SERVING_DUMMY_MODE: "false"
         run: |
           docker run -d \
             --name serving-staging \

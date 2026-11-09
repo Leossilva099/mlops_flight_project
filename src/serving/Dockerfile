@@ -19,7 +19,10 @@ RUN uv sync --frozen --no-dev --no-install-project
 # ---- Runtime stage: only the virtualenv and the app, no uv ----
 FROM python:3.13-slim
 
-RUN useradd --create-home --uid 10001 app
+# libgomp1: OpenMP runtime that LightGBM (the served model) needs; not in the slim image.
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 app
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv

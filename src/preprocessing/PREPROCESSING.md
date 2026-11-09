@@ -31,6 +31,9 @@ severity.
 - Carrier, origin, and destination values are kept unchanged as categorical
   features.
 
+`YEAR` (from `FL_DATE`) is written to the output only so training can split
+2022 (train) / 2023 (test); it is not a model feature.
+
 `ARR_DELAY` is used only to create the target and is not included as a model
 feature.
 
@@ -42,4 +45,4 @@ The processed file is:
 data/train_flights.parquet
 ```
 
-It contains the selected model features and `ARR_DELAY_SEVERITY`.
+It contains the selected model features, `YEAR` and `ARR_DELAY_SEVERITY`.

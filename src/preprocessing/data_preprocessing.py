@@ -23,7 +23,8 @@ MODEL_FEATURES = [
     "CRS_ELAPSED_TIME",
     "DISTANCE",
 ]
-OUTPUT_COLUMNS = MODEL_FEATURES + [LABEL]
+# YEAR is kept only so training can split 2022 (train) / 2023 (test); it is not a model feature.
+OUTPUT_COLUMNS = MODEL_FEATURES + ["YEAR", LABEL]
 CSV_PATH = PROJECT_ROOT / "data" / "data.csv"
 PARQUET_PATH = PROJECT_ROOT / "data" / "data.parquet"
 TRAIN_PATH = PROJECT_ROOT / "data" / "train_flights.parquet"
@@ -59,6 +60,7 @@ def build_training_data(flights, verbose=True):
     flights = flights[flights["CRS_ELAPSED_TIME"].gt(0)]
     report(f"Removed rows with invalid duration: {before - len(flights):,}")
 
+    flights["YEAR"] = flights["FL_DATE"].dt.year.astype("int16")
     flights["CRS_DEP_TIME_MINUTES"] = hhmm_to_minutes(flights["CRS_DEP_TIME"])
     flights["CRS_ARR_TIME_MINUTES"] = hhmm_to_minutes(flights["CRS_ARR_TIME"])
     before = len(flights)
