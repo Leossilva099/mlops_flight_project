@@ -41,7 +41,9 @@ jobs:
       - name: Stop old production container
         run: docker rm -f serving-prod || true
 
-      # Dummy mode until the flight model is integrated
+      # Port 8080 is the one the leaderboard can reach on the 10.17.0.x VMs.
+      # /srv/serving-data on VM2 (owned by uid 10001, the container's user) keeps
+      # the prediction store across redeploys.
       - name: Start production container
         env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
@@ -52,7 +54,8 @@ jobs:
           docker run -d \
             --name serving-prod \
             --restart unless-stopped \
-            -p 9000:8080 \
+            -p 8080:8080 \
+            -v /srv/serving-data:/data \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \

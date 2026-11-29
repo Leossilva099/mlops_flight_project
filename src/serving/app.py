@@ -10,6 +10,11 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
+try:  # `serving.store` when imported as a package (tests), `store` in the image.
+    from .store import PredictionStore
+except ImportError:
+    from store import PredictionStore
+
 # Reuse uvicorn's logger so messages show up in `docker logs`.
 logger = logging.getLogger("uvicorn.error")
 
@@ -62,6 +67,7 @@ FLIGHT_FIELDS = {
 }
 
 DEFAULT_CHUNK_SIZE = 10_000
+DEFAULT_DB_PATH = "/data/serving.db"
 TRUE_VALUES = {"1", "true", "yes"}
 
 
@@ -69,6 +75,9 @@ class ClassifyRequest(BaseModel):
     # Records are deliberately untyped: a malformed record is coerced to NaNs
     # instead of rejecting the whole batch.
     instances: list[Any] = Field(min_length=1)
+    # Sent by the leaderboard; stored so /labels can be joined back on request_id.
+    request_id: Any = None
+    mode: Any = None
 
 
 class ClassifyResponse(BaseModel):
@@ -110,6 +119,18 @@ def _load_model(model_uri: str):
     return mlflow.pyfunc.load_model(model_uri=model_uri)
 
 
+def _open_store() -> PredictionStore | None:
+    path = os.getenv("SERVING_DB_PATH", DEFAULT_DB_PATH)
+    try:
+        store = PredictionStore(path)
+        logger.info("Storing predictions and labels in %s", path)
+        return store
+    except Exception:
+        # Serving predictions matters more than recording them: start anyway.
+        logger.exception("Could not open prediction store at %s; predictions will not be stored", path)
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     state = app.state
@@ -118,6 +139,7 @@ async def lifespan(app: FastAPI):
     state.dummy = os.getenv("SERVING_DUMMY_MODE", "").strip().lower() in TRUE_VALUES
     state.chunk_size = _chunk_size()
     state.model = None
+    state.store = _open_store()
 
     if state.dummy:
         state.model = DummyModel()
@@ -195,6 +217,7 @@ def health(request: Request):
         "status": "healthy",
         "mode": "dummy" if state.dummy else "mlflow",
         "model_loaded": state.model is not None,
+        "storage": state.store is not None,
     }
 
 
@@ -230,7 +253,28 @@ def classify(body: ClassifyRequest, request: Request):
     except Exception as exc:
         logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}")
+    if state.store is not None:
+        try:
+            state.store.save_predictions(body.request_id, body.mode, body.instances, labels)
+        except Exception:
+            # The answer is still returned: a storage problem must not cost a scored request.
+            logger.exception("Could not store predictions for request %s", body.request_id)
     return ClassifyResponse(classifications=labels)
+
+
+@app.post("/labels")
+def receive_labels(body: dict[str, Any], request: Request):
+    """Real outcomes sent by the leaderboard for an earlier /classify request."""
+    store = request.app.state.store
+    # Any non-200 answer makes the leaderboard retry the delivery later.
+    if store is None:
+        raise HTTPException(status_code=503, detail="Prediction store unavailable; labels not saved.")
+    try:
+        matched = store.save_labels(body)
+    except Exception as exc:
+        logger.exception("Could not store labels for request %s", body.get("request_id"))
+        raise HTTPException(status_code=500, detail=f"Could not store labels: {exc}")
+    return {"status": "received", "matched": matched}
 
 
 @app.post("/reload")

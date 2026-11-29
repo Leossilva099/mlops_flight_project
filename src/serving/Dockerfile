@@ -20,13 +20,15 @@ RUN uv sync --frozen --no-dev --no-install-project
 FROM python:3.13-slim
 
 # libgomp1: OpenMP runtime that LightGBM (the served model) needs; not in the slim image.
+# /data holds the prediction store (SQLite); in production a host folder is mounted there.
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 app
+    && useradd --create-home --uid 10001 app \
+    && mkdir /data && chown app:app /data
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-COPY app.py .
+COPY app.py store.py ./
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
