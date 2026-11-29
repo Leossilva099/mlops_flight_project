@@ -1,6 +1,7 @@
 """Unit tests for the FastAPI serving app. MLflow is always mocked."""
 import json
 import math
+import sqlite3
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -38,12 +39,27 @@ def label_by_origin(frame):
 
 
 @pytest.fixture
-def env(monkeypatch):
+def db_path(tmp_path):
+    return tmp_path / "serving.db"
+
+
+@pytest.fixture
+def env(monkeypatch, db_path):
     monkeypatch.setenv("MLFLOW_MODEL_NAME", "flight_delay_model")
     monkeypatch.setenv("MODEL_ALIAS", "staging")
+    monkeypatch.setenv("SERVING_DB_PATH", str(db_path))
     monkeypatch.delenv("SERVING_DUMMY_MODE", raising=False)
     monkeypatch.delenv("PREDICT_CHUNK_SIZE", raising=False)
     return monkeypatch
+
+
+def query(db_path, sql, *params):
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(row) for row in conn.execute(sql, params)]
+    finally:
+        conn.close()
 
 
 @pytest.fixture
@@ -99,7 +115,9 @@ def test_startup_fails_with_invalid_chunk_size(env, load_model, value):
 
 def test_startup_loads_model_by_alias(client, load_model):
     load_model.assert_called_once_with(model_uri="models:/flight_delay_model@staging")
-    assert client.get("/health").json() == {"status": "healthy", "mode": "mlflow", "model_loaded": True}
+    assert client.get("/health").json() == {
+        "status": "healthy", "mode": "mlflow", "model_loaded": True, "storage": True,
+    }
 
 
 def test_startup_survives_model_load_failure(env, load_model):
@@ -115,7 +133,9 @@ def test_startup_survives_model_load_failure(env, load_model):
 
 def test_dummy_mode_never_contacts_mlflow(dummy_client, load_model):
     with patch("mlflow.MlflowClient") as mlflow_client:
-        assert dummy_client.get("/health").json() == {"status": "healthy", "mode": "dummy", "model_loaded": True}
+        assert dummy_client.get("/health").json() == {
+            "status": "healthy", "mode": "dummy", "model_loaded": True, "storage": True,
+        }
         assert dummy_client.post("/classify", json={"instances": [flight()]}).status_code == 200
         assert dummy_client.post("/reload").status_code == 200
         info = dummy_client.get("/model-info").json()
@@ -265,6 +285,124 @@ def test_classify_rejects_bad_model_output(client, mock_model, output, message):
     response = client.post("/classify", json={"instances": [flight(), flight()]})
     assert response.status_code == 500
     assert message in response.json()["detail"]
+
+
+# --- Prediction store ---------------------------------------------------------------
+
+def test_classify_stores_each_instance(client, db_path):
+    origins = ["JFK", "CMH", "ORD"]
+    body = {"request_id": "req-1", "mode": "live", "instances": [flight(ORIGIN=o) for o in origins]}
+    assert client.post("/classify", json=body).status_code == 200
+    rows = query(db_path, "SELECT * FROM predictions ORDER BY position")
+    assert [(r["request_id"], r["mode"], r["position"]) for r in rows] == [("req-1", "live", i) for i in range(3)]
+    assert [r["prediction"] for r in rows] == [LABEL_BY_ORIGIN[o] for o in origins]
+    assert [r["origin"] for r in rows] == origins
+    assert {(r["carrier"], r["dest"], r["fl_date"]) for r in rows} == {("YX", "DCA", "2022-01-14")}
+    assert json.loads(rows[0]["instance"]) == flight(ORIGIN="JFK")
+    assert all(r["label"] is None and r["predicted_at"] for r in rows)
+
+
+def test_classify_stores_requests_without_request_id_or_odd_records(client, db_path):
+    assert client.post("/classify", json={"instances": [flight(), "junk", None]}).status_code == 200
+    rows = query(db_path, "SELECT request_id, mode, origin, instance FROM predictions ORDER BY position")
+    assert len(rows) == 3
+    assert all(r["request_id"] is None and r["mode"] is None for r in rows)
+    assert [r["origin"] for r in rows] == ["CMH", None, None]
+    assert [json.loads(r["instance"]) for r in rows[1:]] == ["junk", None]
+
+
+def test_classify_still_answers_when_storing_fails(client, db_path):
+    with patch("serving.store.PredictionStore.save_predictions", side_effect=sqlite3.OperationalError("disk full")):
+        response = client.post("/classify", json={"request_id": "r", "instances": [flight(ORIGIN="ORD")]})
+    assert response.status_code == 200
+    assert response.json() == {"classifications": ["moderate_delay"]}
+
+
+def test_service_runs_without_a_usable_store(env, load_model, tmp_path):
+    env.setenv("SERVING_DB_PATH", str(tmp_path / "missing-dir" / "serving.db"))
+    with TestClient(app) as client:
+        assert client.get("/health").json()["storage"] is False
+        assert client.post("/classify", json={"instances": [flight()]}).status_code == 200
+        response = client.post("/labels", json={"request_id": "r", "labels": ["on_time"]})
+    assert response.status_code == 503  # Non-200 makes the leaderboard retry later.
+
+
+# --- /labels ------------------------------------------------------------------------
+
+def outcome(arr_delay):
+    return {"DEP_TIME": 851, "DEP_DELAY": -5.0, "ARR_DELAY": arr_delay, "CARRIER_DELAY": None}
+
+
+def test_labels_join_on_request_id_and_position(client, db_path):
+    client.post("/classify", json={"request_id": "req-1", "mode": "sandbox",
+                                   "instances": [flight(ORIGIN=o) for o in ["JFK", "CMH", "ORD"]]})
+    client.post("/classify", json={"request_id": "req-2", "mode": "sandbox", "instances": [flight()]})
+    delivery = {
+        "request_id": "req-1", "mode": "sandbox",
+        "labels": ["severe_delay", "moderate_delay", "on_time"],
+        "outcomes": [outcome(88.0), outcome(20.0), outcome(-11.0)],
+    }
+    response = client.post("/labels", json=delivery)
+    assert response.status_code == 200
+    assert response.json() == {"status": "received", "matched": 3}
+    rows = query(db_path, "SELECT request_id, prediction, label, outcome, labeled_at FROM predictions"
+                          " ORDER BY request_id, position")
+    assert [r["label"] for r in rows] == ["severe_delay", "moderate_delay", "on_time", None]
+    assert [r["prediction"] for r in rows[:3]] == ["severe_delay", "on_time", "moderate_delay"]
+    assert json.loads(rows[0]["outcome"])["ARR_DELAY"] == 88.0
+    assert rows[3]["request_id"] == "req-2" and rows[3]["labeled_at"] is None
+    deliveries = query(db_path, "SELECT request_id, mode, matched, payload FROM label_deliveries")
+    assert [(d["request_id"], d["mode"], d["matched"]) for d in deliveries] == [("req-1", "sandbox", 3)]
+    assert json.loads(deliveries[0]["payload"]) == delivery
+
+
+def test_labels_for_unknown_request_are_kept_and_acknowledged(client, db_path):
+    response = client.post("/labels", json={"request_id": "never-seen", "mode": "live", "labels": ["on_time"]})
+    assert response.status_code == 200
+    assert response.json() == {"status": "received", "matched": 0}
+    assert query(db_path, "SELECT request_id, matched FROM label_deliveries") == [
+        {"request_id": "never-seen", "matched": 0},
+    ]
+
+
+def test_labels_retry_is_harmless(client, db_path):
+    client.post("/classify", json={"request_id": "req-1", "instances": [flight()]})
+    delivery = {"request_id": "req-1", "mode": "live", "labels": ["severe_delay"], "outcomes": [outcome(70.0)]}
+    for _ in range(2):
+        assert client.post("/labels", json=delivery).json()["matched"] == 1
+    assert [r["label"] for r in query(db_path, "SELECT label FROM predictions")] == ["severe_delay"]
+
+
+def test_labels_with_more_or_fewer_entries_match_what_aligns(client, db_path):
+    client.post("/classify", json={"request_id": "req-1", "instances": [flight(), flight()]})
+    response = client.post("/labels", json={"request_id": "req-1", "labels": ["on_time", "on_time", "on_time"]})
+    assert response.json()["matched"] == 2
+    client.post("/classify", json={"request_id": "req-2", "instances": [flight(), flight()]})
+    response = client.post("/labels", json={"request_id": "req-2", "labels": ["severe_delay"]})
+    assert response.json()["matched"] == 1
+    assert query(db_path, "SELECT label FROM predictions WHERE request_id = 'req-2' ORDER BY position") == [
+        {"label": "severe_delay"}, {"label": None},
+    ]
+
+
+def test_labels_with_unexpected_content_are_still_acknowledged(client, db_path):
+    response = client.post("/labels", json={"request_id": 123, "labels": "oops", "outcomes": None, "extra": 1})
+    assert response.status_code == 200
+    assert response.json()["matched"] == 0
+    assert query(db_path, "SELECT request_id FROM label_deliveries") == [{"request_id": "123"}]
+
+
+@pytest.mark.parametrize("body", [b"[]", b'"labels"', b"{not json"])
+def test_labels_rejects_a_body_that_is_not_a_json_object(client, body):
+    response = client.post("/labels", content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+
+
+def test_labels_storage_failure_returns_500(client):
+    with patch("serving.store.PredictionStore.save_labels", side_effect=sqlite3.OperationalError("disk full")):
+        response = client.post("/labels", json={"request_id": "r", "labels": ["on_time"]})
+    assert response.status_code == 500
+    assert "disk full" in response.json()["detail"]
 
 
 # --- /reload ----------------------------------------------------------------------

@@ -10,6 +10,7 @@ Configuration:
 """
 import os
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -187,6 +188,39 @@ def test_concurrent_requests():
     for response in responses:
         assert response.status_code == 200, response.text[:500]
         assert response.json()["classifications"] == expected
+
+
+# --- /labels -----------------------------------------------------------------
+# These requests use mode "e2e-test" so they never mix with sandbox or live data,
+# even when the tests are pointed at production.
+
+def test_prediction_store_is_available(health):
+    assert health["storage"] is True, "Prediction store not available; see the container logs"
+
+
+def test_labels_are_joined_to_the_classify_request():
+    request_id = f"e2e-{uuid.uuid4()}"
+    response = requests.post(
+        f"{BASE_URL}/classify",
+        json={"request_id": request_id, "mode": "e2e-test", "instances": FLIGHTS},
+        timeout=REQUEST_TIMEOUT,
+    )
+    assert response.status_code == 200, response.text[:500]
+    delivery = {
+        "request_id": request_id, "mode": "e2e-test",
+        "labels": ["on_time"] * len(FLIGHTS),
+        "outcomes": [{"ARR_DELAY": -3.0} for _ in FLIGHTS],
+    }
+    response = requests.post(f"{BASE_URL}/labels", json=delivery, timeout=REQUEST_TIMEOUT)
+    assert response.status_code == 200, response.text[:500]
+    assert response.json() == {"status": "received", "matched": len(FLIGHTS)}
+
+
+def test_labels_for_an_unknown_request_still_return_200():
+    delivery = {"request_id": f"e2e-unknown-{uuid.uuid4()}", "mode": "e2e-test", "labels": ["on_time"]}
+    response = requests.post(f"{BASE_URL}/labels", json=delivery, timeout=REQUEST_TIMEOUT)
+    assert response.status_code == 200, response.text[:500]
+    assert response.json()["matched"] == 0
 
 
 # --- /reload -----------------------------------------------------------------
