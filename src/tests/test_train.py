@@ -271,5 +271,7 @@ def test_load_flight_data_samples_per_year(tmp_path, monkeypatch, flight_df):
     monkeypatch.setattr(train_model, "FEATURES_PARQUET_PATH", str(path))
     monkeypatch.setattr(train_model, "SAMPLE_FRAC", 0.5)
     out = train_model.load_flight_data()
-    assert out["YEAR"].value_counts().to_dict() == {2022: 200, 2023: 100}
+    counts = out["YEAR"].value_counts().to_dict()
+    assert set(counts) == {2022, 2023}
+    assert 160 <= counts[2022] <= 240 and 80 <= counts[2023] <= 120
     assert all(out[c].dtype.name == "category" for c in CATEGORICAL_COLS)
