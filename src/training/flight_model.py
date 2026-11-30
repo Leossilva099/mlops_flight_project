@@ -1,27 +1,75 @@
-"""MLflow pyfunc wrapper: raw BTS columns in, one label string per flight out.
-
-Self-contained on purpose (numpy/pandas only, no pyarrow/eda imports): it is
-loaded by the serving image, which does not ship the preprocessing code.
-Logged with code_paths=[this file] so MLflow can unpickle it there.
-"""
 import mlflow.pyfunc
 import numpy as np
 import pandas as pd
 
 CLASS_NAMES = ["on_time", "moderate_delay", "severe_delay"]
-CATEGORICAL_COLS = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST", "PREV_LEG_ORIGIN", "PREV_LEG_DEST"]
-TIME_FEATURES = ["HOUR_SIN", "HOUR_COS", "DOW_SIN", "DOW_COS", "MONTH_SIN", "MONTH_COS",
-                 "DOY_SIN", "DOY_COS", "IS_WEEKEND", "EVENING_BANK", "JULY4_WINDOW",
-                 "THANKSGIVING_WINDOW", "CHRISTMAS_WINDOW"]
-ROTATION_FEATURES = ["LEG_NUM_DAY", "LEGS_TODAY", "SCHED_TURNAROUND_MIN", "CUM_ELAPSED_TIME",
-                     "CUM_DISTANCE", "PREV_LEG_ELAPSED_TIME", "PREV_LEG_ORIGIN", "PREV_LEG_DEST",
-                     "PREV_LEG_DISTANCE", "REPOSITIONED"]
-MODEL_FEATURES = ["MONTH", "DAY_OF_MONTH", "DAY_OF_WEEK", "OP_UNIQUE_CARRIER", "ORIGIN", "DEST",
-                  "CRS_DEP_TIME_MINUTES", "CRS_ARR_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"] + TIME_FEATURES + ROTATION_FEATURES
+CATEGORICAL_COLS = [
+    "OP_UNIQUE_CARRIER",
+    "ORIGIN",
+    "DEST",
+    "ROUTE",
+    "CARRIER_ORIGIN",
+    "CARRIER_DEST",
+    "PREV_LEG_ORIGIN",
+    "PREV_LEG_DEST",
+]
+TIME_FEATURES = [
+    "HOUR_SIN",
+    "HOUR_COS",
+    "DOW_SIN",
+    "DOW_COS",
+    "MONTH_SIN",
+    "MONTH_COS",
+    "DOY_SIN",
+    "DOY_COS",
+    "IS_WEEKEND",
+    "EVENING_BANK",
+    "JULY4_WINDOW",
+    "THANKSGIVING_WINDOW",
+    "CHRISTMAS_WINDOW",
+]
+SCHEDULE_FEATURES = [
+    "IMPLIED_SPEED_MPH",
+    "IS_OVERNIGHT",
+    "NET_TZ_SHIFT_MIN",
+    "ROUTE",
+    "CARRIER_ORIGIN",
+    "CARRIER_DEST",
+]
+CONGESTION_FEATURES = [
+    "ORIGIN_DEP_HOUR_VOL",
+    "DEST_ARR_HOUR_VOL",
+    "ORIGIN_TOTAL_HOUR_OPS",
+    "CARRIER_ORIGIN_HOUR_VOL",
+]
+ROTATION_FEATURES = [
+    "LEG_NUM_DAY",
+    "LEGS_TODAY",
+    "SCHED_TURNAROUND_MIN",
+    "TIGHT_TURNAROUND",
+    "CUM_ELAPSED_TIME",
+    "CUM_DISTANCE",
+    "PREV_LEG_ELAPSED_TIME",
+    "PREV_LEG_ORIGIN",
+    "PREV_LEG_DEST",
+    "PREV_LEG_DISTANCE",
+    "REPOSITIONED",
+]
+MODEL_FEATURES = [
+    "MONTH",
+    "DAY_OF_MONTH",
+    "DAY_OF_WEEK",
+    "OP_UNIQUE_CARRIER",
+    "ORIGIN",
+    "DEST",
+    "CRS_DEP_TIME_MINUTES",
+    "CRS_ARR_TIME_MINUTES",
+    "CRS_ELAPSED_TIME",
+    "DISTANCE",
+] + TIME_FEATURES + SCHEDULE_FEATURES + CONGESTION_FEATURES + ROTATION_FEATURES
 
 
 def hhmm_to_minutes(values):
-    """Same rule as preprocessing.data_preprocessing.hhmm_to_minutes (a test keeps them equal)."""
     values = pd.to_numeric(values, errors="coerce")
     values = values.mask(values.eq(2400), 0)
     hours, minutes = values.floordiv(100), values.mod(100)
@@ -30,7 +78,6 @@ def hhmm_to_minutes(values):
 
 
 def add_time_features(out, raw):
-    """Same cyclical time + weekend/evening-bank/holiday-window features as preprocessing."""
     df = out.copy()
     dates = pd.to_datetime(raw["FL_DATE"], errors="coerce") if "FL_DATE" in raw else pd.Series(pd.NaT, index=raw.index)
     hour = df["CRS_DEP_TIME_MINUTES"] / 60.0
@@ -56,8 +103,77 @@ def add_time_features(out, raw):
     return df
 
 
+def add_schedule_features(out, raw):
+    df = out.copy()
+    elapsed = df["CRS_ELAPSED_TIME"].astype("float32")
+    dist = df["DISTANCE"].astype("float32")
+    dep = df["CRS_DEP_TIME_MINUTES"].astype("float32")
+    arr = df["CRS_ARR_TIME_MINUTES"].astype("float32")
+
+    df["IMPLIED_SPEED_MPH"] = np.where(elapsed > 0, dist / (elapsed / 60.0), np.nan).astype("float32")
+    overnight = (arr < dep).astype("float32")
+    overnight[arr.isna() | dep.isna()] = np.nan
+    df["IS_OVERNIGHT"] = overnight
+    df["NET_TZ_SHIFT_MIN"] = ((((arr - dep) - elapsed + 720.0) % 1440.0) - 720.0).astype("float32")
+
+    origin_s = raw["ORIGIN"].astype("string") if "ORIGIN" in raw else pd.Series(pd.NA, index=raw.index, dtype="string")
+    dest_s = raw["DEST"].astype("string") if "DEST" in raw else pd.Series(pd.NA, index=raw.index, dtype="string")
+    carrier_s = (
+        raw["OP_UNIQUE_CARRIER"].astype("string")
+        if "OP_UNIQUE_CARRIER" in raw
+        else pd.Series(pd.NA, index=raw.index, dtype="string")
+    )
+
+    df["ROUTE"] = (origin_s + "_" + dest_s).astype("object").where(origin_s.notna() & dest_s.notna(), np.nan)
+    df["CARRIER_ORIGIN"] = (carrier_s + "_" + origin_s).astype("object").where(carrier_s.notna() & origin_s.notna(), np.nan)
+    df["CARRIER_DEST"] = (carrier_s + "_" + dest_s).astype("object").where(carrier_s.notna() & dest_s.notna(), np.nan)
+    return df
+
+
+def add_congestion_features(out, raw):
+    df = out.copy()
+    df["_origin"] = raw["ORIGIN"].astype("object") if "ORIGIN" in raw else pd.Series(np.nan, index=raw.index)
+    df["_dest"] = raw["DEST"].astype("object") if "DEST" in raw else pd.Series(np.nan, index=raw.index)
+    df["_carrier"] = raw["OP_UNIQUE_CARRIER"].astype("object") if "OP_UNIQUE_CARRIER" in raw else pd.Series(np.nan, index=raw.index)
+    df["_date"] = pd.to_datetime(raw["FL_DATE"], errors="coerce") if "FL_DATE" in raw else pd.Series(pd.NaT, index=raw.index)
+    df["_dep_h"] = df["CRS_DEP_TIME_MINUTES"].floordiv(60).astype("float32")
+    df["_arr_h"] = df["CRS_ARR_TIME_MINUTES"].floordiv(60).astype("float32")
+
+    df["ORIGIN_DEP_HOUR_VOL"] = (
+        df.groupby(["_origin", "_date", "_dep_h"], sort=False)["CRS_DEP_TIME_MINUTES"]
+        .transform("size")
+        .astype("float32")
+    )
+    df["DEST_ARR_HOUR_VOL"] = (
+        df.groupby(["_dest", "_date", "_arr_h"], sort=False)["CRS_ARR_TIME_MINUTES"]
+        .transform("size")
+        .astype("float32")
+    )
+    df["CARRIER_ORIGIN_HOUR_VOL"] = (
+        df.groupby(["_carrier", "_origin", "_date", "_dep_h"], sort=False)["CRS_DEP_TIME_MINUTES"]
+        .transform("size")
+        .astype("float32")
+    )
+
+    arr_vol = (
+        df.groupby(["_dest", "_date", "_arr_h"], sort=False)
+        .size()
+        .rename("_origin_arr_vol")
+    )
+    arr_vol.index.names = ["_origin", "_date", "_dep_h"]
+    origin_arr_vol = (
+        df[["_origin", "_date", "_dep_h"]]
+        .merge(arr_vol, on=["_origin", "_date", "_dep_h"], how="left", sort=False)["_origin_arr_vol"]
+        .fillna(0.0)
+        .to_numpy(dtype="float32")
+    )
+    total_ops = df["ORIGIN_DEP_HOUR_VOL"].to_numpy(dtype="float32") + origin_arr_vol
+    df["ORIGIN_TOTAL_HOUR_OPS"] = total_ops.astype("float32")
+
+    return df.drop(columns=["_origin", "_dest", "_carrier", "_date", "_dep_h", "_arr_h"])
+
+
 def add_rotation_features(out, raw):
-    """Best-effort aircraft rotation from the records in this request (grouped by tail + date)."""
     df = out.copy()
     tail = raw["TAIL_NUM"].astype("object") if "TAIL_NUM" in raw else pd.Series(np.nan, index=raw.index)
     date = raw["FL_DATE"].astype("object") if "FL_DATE" in raw else pd.Series(np.nan, index=raw.index)
@@ -78,6 +194,9 @@ def add_rotation_features(out, raw):
     df["LEG_NUM_DAY"] = (g.cumcount() + 1).astype("int16")
     df["LEGS_TODAY"] = g["CRS_DEP_TIME_MINUTES"].transform("size").astype("int16")
     df["SCHED_TURNAROUND_MIN"] = (df["CRS_DEP_TIME_MINUTES"] - prev_arr).astype("float32")
+    tight = (df["SCHED_TURNAROUND_MIN"] < 45.0).astype("float32")
+    tight[df["SCHED_TURNAROUND_MIN"].isna()] = np.nan
+    df["TIGHT_TURNAROUND"] = tight
     df["CUM_ELAPSED_TIME"] = (g["CRS_ELAPSED_TIME"].cumsum() - df["CRS_ELAPSED_TIME"]).astype("float32")
     df["CUM_DISTANCE"] = (g["DISTANCE"].cumsum() - df["DISTANCE"]).astype("float32")
     df["PREV_LEG_ELAPSED_TIME"] = prev_elapsed.astype("float32")
@@ -92,10 +211,6 @@ def add_rotation_features(out, raw):
 
 
 def to_model_frame(raw, categories):
-    """Raw BTS frame -> the exact feature frame the model was trained on.
-
-    Missing columns / bad values become NaN; unseen categories become NaN.
-    """
     def col(name):
         return raw[name] if name in raw else pd.Series(np.nan, index=raw.index)
 
@@ -106,6 +221,8 @@ def to_model_frame(raw, categories):
     out["CRS_ARR_TIME_MINUTES"] = hhmm_to_minutes(col("CRS_ARR_TIME"))
 
     out = add_time_features(out, raw)
+    out = add_schedule_features(out, raw)
+    out = add_congestion_features(out, raw)
     out = add_rotation_features(out, raw)
 
     for c in CATEGORICAL_COLS:
@@ -116,8 +233,8 @@ def to_model_frame(raw, categories):
 
 class FlightDelayModel(mlflow.pyfunc.PythonModel):
     def __init__(self, model, categories):
-        self.model = model  # fitted LGBMClassifier; class ids follow CLASS_NAMES
-        self.categories = categories  # {categorical col: categories seen in training}
+        self.model = model
+        self.categories = categories
 
     def predict(self, context, model_input, params=None):
         frame = to_model_frame(pd.DataFrame(model_input), self.categories)
