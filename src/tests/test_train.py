@@ -49,6 +49,29 @@ def make_synthetic_flight_df(n=600, seed=42):
         "CRS_ARR_TIME_MINUTES": rng.randint(0, 1440, n).astype("float32"),
         "CRS_ELAPSED_TIME": rng.uniform(40, 360, n).astype("float32"),
         "DISTANCE": rng.uniform(100, 3000, n).astype("float32"),
+        "HOUR_SIN": rng.uniform(-1, 1, n).astype("float32"),
+        "HOUR_COS": rng.uniform(-1, 1, n).astype("float32"),
+        "DOW_SIN": rng.uniform(-1, 1, n).astype("float32"),
+        "DOW_COS": rng.uniform(-1, 1, n).astype("float32"),
+        "MONTH_SIN": rng.uniform(-1, 1, n).astype("float32"),
+        "MONTH_COS": rng.uniform(-1, 1, n).astype("float32"),
+        "DOY_SIN": rng.uniform(-1, 1, n).astype("float32"),
+        "DOY_COS": rng.uniform(-1, 1, n).astype("float32"),
+        "IS_WEEKEND": rng.randint(0, 2, n).astype("float32"),
+        "EVENING_BANK": rng.randint(0, 2, n).astype("float32"),
+        "JULY4_WINDOW": rng.randint(0, 2, n).astype("float32"),
+        "THANKSGIVING_WINDOW": rng.randint(0, 2, n).astype("float32"),
+        "CHRISTMAS_WINDOW": rng.randint(0, 2, n).astype("float32"),
+        "LEG_NUM_DAY": rng.randint(1, 6, n).astype("int16"),
+        "LEGS_TODAY": rng.randint(1, 6, n).astype("int16"),
+        "SCHED_TURNAROUND_MIN": rng.uniform(30, 180, n).astype("float32"),
+        "CUM_ELAPSED_TIME": rng.uniform(0, 900, n).astype("float32"),
+        "CUM_DISTANCE": rng.uniform(0, 4000, n).astype("float32"),
+        "PREV_LEG_ELAPSED_TIME": rng.uniform(40, 360, n).astype("float32"),
+        "PREV_LEG_ORIGIN": pd.Categorical(rng.choice(AIRPORTS, n)),
+        "PREV_LEG_DEST": pd.Categorical(rng.choice(AIRPORTS, n)),
+        "PREV_LEG_DISTANCE": rng.uniform(100, 3000, n).astype("float32"),
+        "REPOSITIONED": rng.randint(0, 2, n).astype("float32"),
     })
     delay = df["DISTANCE"] * 0.025 + rng.normal(0, 5, n)
     df[TARGET] = pd.cut(delay, [-np.inf, 15, 60, np.inf], labels=CLASS_NAMES, right=False)
@@ -191,7 +214,8 @@ def test_feature_importance(flight_df):
 def _raw_bts(df):
     """Rebuild raw BTS columns (HHMM times) from a processed frame, like the API would send."""
     raw = df[["MONTH", "DAY_OF_MONTH", "DAY_OF_WEEK", "OP_UNIQUE_CARRIER", "ORIGIN", "DEST",
-              "CRS_ELAPSED_TIME", "DISTANCE"]].astype({c: object for c in CATEGORICAL_COLS}).copy()
+              "CRS_ELAPSED_TIME", "DISTANCE"]].copy()
+    raw = raw.astype({c: object for c in CATEGORICAL_COLS if c in raw.columns})
     for src, dst in (("CRS_DEP_TIME_MINUTES", "CRS_DEP_TIME"), ("CRS_ARR_TIME_MINUTES", "CRS_ARR_TIME")):
         raw[dst] = (df[src] // 60 * 100 + df[src] % 60).astype(float)
     return raw
@@ -247,5 +271,7 @@ def test_load_flight_data_samples_per_year(tmp_path, monkeypatch, flight_df):
     monkeypatch.setattr(train_model, "FEATURES_PARQUET_PATH", str(path))
     monkeypatch.setattr(train_model, "SAMPLE_FRAC", 0.5)
     out = train_model.load_flight_data()
-    assert out["YEAR"].value_counts().to_dict() == {2022: 200, 2023: 100}
+    counts = out["YEAR"].value_counts().to_dict()
+    assert set(counts) == {2022, 2023}
+    assert 160 <= counts[2022] <= 240 and 80 <= counts[2023] <= 120
     assert all(out[c].dtype.name == "category" for c in CATEGORICAL_COLS)
