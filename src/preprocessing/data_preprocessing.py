@@ -20,18 +20,24 @@ ROTATION_FEATURES = [
     "CUM_DISTANCE",
     "PREV_LEG_ELAPSED_TIME",
     "PREV_LEG_ORIGIN",
+    "PREV_LEG_DEST",
+    "PREV_LEG_DISTANCE",
     "REPOSITIONED",
 ]
 TIME_FEATURES = [
-    "DEP_HOUR",
-    "ARR_HOUR",
+    "HOUR_SIN",
+    "HOUR_COS",
+    "DOW_SIN",
+    "DOW_COS",
+    "MONTH_SIN",
+    "MONTH_COS",
+    "DOY_SIN",
+    "DOY_COS",
     "IS_WEEKEND",
-    "DAY_OF_YEAR",
-    "WEEK_OF_YEAR",
-    "IS_REDEYE",
-    "ARR_NEXT_DAY",
-    "BLOCK_PER_MILE",
-    "SCHED_SPEED_MPH",
+    "EVENING_BANK",
+    "JULY4_WINDOW",
+    "THANKSGIVING_WINDOW",
+    "CHRISTMAS_WINDOW",
 ]
 MODEL_FEATURES = [
     "MONTH",
@@ -62,18 +68,26 @@ def hhmm_to_minutes(values):
 
 
 def add_time_features(flights):
-    """Time-of-day / calendar / schedule-intensity features, all from fields the API receives."""
+    """Cyclical time, weekend/evening-bank and US holiday-window flags (all schedule-derived)."""
     df = flights
-    df["DEP_HOUR"] = (df["CRS_DEP_TIME_MINUTES"] // 60).astype("float32")
-    df["ARR_HOUR"] = (df["CRS_ARR_TIME_MINUTES"] // 60).astype("float32")
+    hour = df["CRS_DEP_TIME_MINUTES"] / 60.0
+    df["HOUR_SIN"] = np.sin(2 * np.pi * hour / 24.0).astype("float32")
+    df["HOUR_COS"] = np.cos(2 * np.pi * hour / 24.0).astype("float32")
+    dow = df["DAY_OF_WEEK"].astype("float32") - 1.0
+    df["DOW_SIN"] = np.sin(2 * np.pi * dow / 7.0).astype("float32")
+    df["DOW_COS"] = np.cos(2 * np.pi * dow / 7.0).astype("float32")
+    month = df["MONTH"].astype("float32") - 1.0
+    df["MONTH_SIN"] = np.sin(2 * np.pi * month / 12.0).astype("float32")
+    df["MONTH_COS"] = np.cos(2 * np.pi * month / 12.0).astype("float32")
+    doy = df["FL_DATE"].dt.dayofyear.astype("float32") - 1.0
+    df["DOY_SIN"] = np.sin(2 * np.pi * doy / 365.25).astype("float32")
+    df["DOY_COS"] = np.cos(2 * np.pi * doy / 365.25).astype("float32")
     df["IS_WEEKEND"] = df["DAY_OF_WEEK"].isin([6, 7]).astype("float32")
-    df["DAY_OF_YEAR"] = df["FL_DATE"].dt.dayofyear.astype("float32")
-    df["WEEK_OF_YEAR"] = df["FL_DATE"].dt.isocalendar().week.to_numpy(dtype="float32", na_value=np.nan)
-    df["IS_REDEYE"] = (df["DEP_HOUR"] < 6).astype("float32")
-    df["ARR_NEXT_DAY"] = (df["CRS_ARR_TIME_MINUTES"] < df["CRS_DEP_TIME_MINUTES"]).astype("float32")
-    elapsed, dist = df["CRS_ELAPSED_TIME"], df["DISTANCE"]
-    df["BLOCK_PER_MILE"] = (elapsed / dist).replace([np.inf, -np.inf], np.nan).astype("float32")
-    df["SCHED_SPEED_MPH"] = (dist / (elapsed / 60.0)).replace([np.inf, -np.inf], np.nan).astype("float32")
+    df["EVENING_BANK"] = ((hour >= 19) & (hour < 22)).astype("float32")
+    md = df["FL_DATE"].dt.month * 100 + df["FL_DATE"].dt.day
+    df["JULY4_WINDOW"] = ((md >= 701) & (md <= 707)).astype("float32")
+    df["THANKSGIVING_WINDOW"] = ((md >= 1122) & (md <= 1128)).astype("float32")
+    df["CHRISTMAS_WINDOW"] = ((md >= 1220) & (md <= 1231)).astype("float32")
     return df
 
 
@@ -92,6 +106,7 @@ def add_rotation_features(flights):
     prev_elapsed = g["CRS_ELAPSED_TIME"].shift(1)
     prev_origin = g["ORIGIN"].shift(1)
     prev_dest = g["DEST"].shift(1)
+    prev_distance = g["DISTANCE"].shift(1)
 
     df["LEG_NUM_DAY"] = (g.cumcount() + 1).astype("int16")
     df["LEGS_TODAY"] = g["CRS_DEP_TIME_MINUTES"].transform("size").astype("int16")
@@ -100,6 +115,8 @@ def add_rotation_features(flights):
     df["CUM_DISTANCE"] = (g["DISTANCE"].cumsum() - df["DISTANCE"]).astype("float32")
     df["PREV_LEG_ELAPSED_TIME"] = prev_elapsed.astype("float32")
     df["PREV_LEG_ORIGIN"] = prev_origin.astype("category")
+    df["PREV_LEG_DEST"] = prev_dest.astype("category")
+    df["PREV_LEG_DISTANCE"] = prev_distance.astype("float32")
     rep = (prev_dest.astype("object") != df["ORIGIN"].astype("object")).astype("float32")
     rep[prev_dest.isna()] = float("nan")
     df["REPOSITIONED"] = rep
