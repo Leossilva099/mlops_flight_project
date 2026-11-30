@@ -10,6 +10,7 @@ import mlflow
 from mlflow.tracking import MlflowClient
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import sklearn
 from sklearn.calibration import calibration_curve
 from sklearn.metrics import (
@@ -50,7 +51,7 @@ TARGET = "ARR_DELAY_SEVERITY"  # on_time < 15 min, moderate_delay 15-59, severe_
 # Balancing of the TRAINING set only (2022); the 2023 test set is never touched.
 #   BALANCE_STRATEGY: "undersample" (default) | "none"
 #   UNDERSAMPLE_RATIO: max rows per class = ratio * minority-class count (1.0 = fully balanced)
-BALANCE_STRATEGY = os.getenv("BALANCE_STRATEGY", "undersample").lower()
+BALANCE_STRATEGY = os.getenv("BALANCE_STRATEGY", "none").lower()
 if BALANCE_STRATEGY not in ("undersample", "none"):
     raise EnvironmentError(f"BALANCE_STRATEGY must be 'undersample' or 'none', got {BALANCE_STRATEGY!r}")
 UNDERSAMPLE_RATIO = float(os.getenv("UNDERSAMPLE_RATIO", "1.0"))
@@ -81,11 +82,13 @@ HYPERPARAMS = [
 def load_flight_data():
     """Load the preprocessed parquet (built from data.csv if missing), sampling SAMPLE_FRAC per year."""
     path = Path(FEATURES_PARQUET_PATH)
-    if not path.exists():
+    required = MODEL_FEATURES + ["YEAR", TARGET]
+    # Rebuild when the parquet is missing or predates a feature-list change (e.g. rotation features).
+    if not path.exists() or not set(required).issubset(pq.ParquetFile(path).schema.names):
         sys.path.insert(0, str(PROJECT_ROOT / "src" / "preprocessing"))
         from data_preprocessing import process_data  # needs pyarrow + eda.data_utils
         process_data(output_path=path)
-    df = pd.read_parquet(path, columns=MODEL_FEATURES + ["YEAR", TARGET])
+    df = pd.read_parquet(path, columns=required)
     if SAMPLE_FRAC < 1.0:
         df = df.groupby("YEAR", group_keys=False).sample(frac=SAMPLE_FRAC, random_state=RANDOM_STATE)
     for col in CATEGORICAL_COLS:

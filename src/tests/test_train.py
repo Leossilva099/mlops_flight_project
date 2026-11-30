@@ -49,6 +49,23 @@ def make_synthetic_flight_df(n=600, seed=42):
         "CRS_ARR_TIME_MINUTES": rng.randint(0, 1440, n).astype("float32"),
         "CRS_ELAPSED_TIME": rng.uniform(40, 360, n).astype("float32"),
         "DISTANCE": rng.uniform(100, 3000, n).astype("float32"),
+        "DEP_HOUR": rng.randint(0, 24, n).astype("float32"),
+        "ARR_HOUR": rng.randint(0, 24, n).astype("float32"),
+        "IS_WEEKEND": rng.randint(0, 2, n).astype("float32"),
+        "DAY_OF_YEAR": rng.randint(1, 366, n).astype("float32"),
+        "WEEK_OF_YEAR": rng.randint(1, 53, n).astype("float32"),
+        "IS_REDEYE": rng.randint(0, 2, n).astype("float32"),
+        "ARR_NEXT_DAY": rng.randint(0, 2, n).astype("float32"),
+        "BLOCK_PER_MILE": rng.uniform(1.5, 3.0, n).astype("float32"),
+        "SCHED_SPEED_MPH": rng.uniform(300, 600, n).astype("float32"),
+        "LEG_NUM_DAY": rng.randint(1, 6, n).astype("int16"),
+        "LEGS_TODAY": rng.randint(1, 6, n).astype("int16"),
+        "SCHED_TURNAROUND_MIN": rng.uniform(30, 180, n).astype("float32"),
+        "CUM_ELAPSED_TIME": rng.uniform(0, 900, n).astype("float32"),
+        "CUM_DISTANCE": rng.uniform(0, 4000, n).astype("float32"),
+        "PREV_LEG_ELAPSED_TIME": rng.uniform(40, 360, n).astype("float32"),
+        "PREV_LEG_ORIGIN": pd.Categorical(rng.choice(AIRPORTS, n)),
+        "REPOSITIONED": rng.randint(0, 2, n).astype("float32"),
     })
     delay = df["DISTANCE"] * 0.025 + rng.normal(0, 5, n)
     df[TARGET] = pd.cut(delay, [-np.inf, 15, 60, np.inf], labels=CLASS_NAMES, right=False)
@@ -191,7 +208,8 @@ def test_feature_importance(flight_df):
 def _raw_bts(df):
     """Rebuild raw BTS columns (HHMM times) from a processed frame, like the API would send."""
     raw = df[["MONTH", "DAY_OF_MONTH", "DAY_OF_WEEK", "OP_UNIQUE_CARRIER", "ORIGIN", "DEST",
-              "CRS_ELAPSED_TIME", "DISTANCE"]].astype({c: object for c in CATEGORICAL_COLS}).copy()
+              "CRS_ELAPSED_TIME", "DISTANCE"]].copy()
+    raw = raw.astype({c: object for c in CATEGORICAL_COLS if c in raw.columns})
     for src, dst in (("CRS_DEP_TIME_MINUTES", "CRS_DEP_TIME"), ("CRS_ARR_TIME_MINUTES", "CRS_ARR_TIME")):
         raw[dst] = (df[src] // 60 * 100 + df[src] % 60).astype(float)
     return raw

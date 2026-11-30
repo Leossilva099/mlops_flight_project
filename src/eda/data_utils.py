@@ -9,6 +9,7 @@ KEEP = [
     "DAY_OF_MONTH",
     "DAY_OF_WEEK",
     "OP_UNIQUE_CARRIER",
+    "TAIL_NUM",
     "ORIGIN",
     "DEST",
     "CRS_DEP_TIME",
