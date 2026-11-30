@@ -88,9 +88,16 @@ def load_flight_data():
         sys.path.insert(0, str(PROJECT_ROOT / "src" / "preprocessing"))
         from data_preprocessing import process_data  # needs pyarrow + eda.data_utils
         process_data(output_path=path)
-    df = pd.read_parquet(path, columns=required)
     if SAMPLE_FRAC < 1.0:
-        df = df.groupby("YEAR", group_keys=False).sample(frac=SAMPLE_FRAC, random_state=RANDOM_STATE)
+        # Sample per parquet batch so the full 13M-row frame is never materialised at once.
+        reader = pq.ParquetFile(path)
+        parts = []
+        for batch in reader.iter_batches(batch_size=150_000, columns=required):
+            parts.append(batch.to_pandas().sample(frac=SAMPLE_FRAC, random_state=RANDOM_STATE))
+        df = pd.concat(parts, ignore_index=True)
+        del parts
+    else:
+        df = pd.read_parquet(path, columns=required)
     for col in CATEGORICAL_COLS:
         df[col] = df[col].astype("category")
     return df.reset_index(drop=True)

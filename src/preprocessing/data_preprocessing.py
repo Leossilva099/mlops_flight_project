@@ -1,4 +1,6 @@
 from pathlib import Path
+import gc
+import os
 import sys
 import numpy as np
 import pandas as pd
@@ -254,24 +256,67 @@ def build_training_data(flights, verbose=True):
     return flights[OUTPUT_COLUMNS].copy()
 
 
-def process_data(csv_path=CSV_PATH, parquet_path=None, output_path=TRAIN_PATH):
-    parquet_path = parquet_path or PARQUET_PATH
+def process_data(csv_path=CSV_PATH, parquet_path=None, output_path=TRAIN_PATH, chunk_days=30):
+    """Build train_flights.parquet block by block (whole days), so peak RAM stays bounded.
 
+    Each block contains complete FL_DATEs, which is what rotation (tail-day groups) and
+    congestion (airport-date-hour counts) require to stay correct across blocks.
+    """
+    parquet_path = parquet_path or PARQUET_PATH
     if not Path(parquet_path).exists() or not set(KEEP).issubset(get_parquet_columns(parquet_path)):
         convert_csv_to_parquet(csv_path, parquet_path)
 
-    processed = build_training_data(load_flights(parquet_path))
+    dates = pd.read_parquet(parquet_path, columns=["FL_DATE"])["FL_DATE"].dt.normalize()
+    unique_dates = sorted(pd.unique(dates))
+    del dates
+    gc.collect()
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(
-        pa.Table.from_pandas(processed, preserve_index=False),
-        output_path,
-        compression="snappy",
-    )
+    Path(output_path).unlink(missing_ok=True)
+    writer, writer_schema = None, None
+    total = len(unique_dates)
+    try:
+        for start in range(0, total, chunk_days):
+            batch = unique_dates[start:start + chunk_days]
+            lo, hi = pd.Timestamp(batch[0]), pd.Timestamp(batch[-1]) + pd.Timedelta(days=1)
+            table = pq.read_table(parquet_path, filters=[("FL_DATE", ">=", lo), ("FL_DATE", "<", hi)])
+            chunk = table.to_pandas()
+            del table
+
+            processed = build_training_data(chunk, verbose=False)
+            del chunk
+            gc.collect()
+            if processed.empty:
+                del processed
+                continue
+
+            # Write categoricals as plain strings; training re-casts CATEGORICAL_COLS. This keeps
+            # every block's schema identical so one ParquetWriter can append them all.
+            for column in processed.columns:
+                if str(processed[column].dtype) == "category":
+                    processed[column] = processed[column].astype("object")
+
+            arrow = pa.Table.from_pandas(processed, preserve_index=False)
+            del processed
+            if writer is None:
+                writer_schema = arrow.schema
+                writer = pq.ParquetWriter(output_path, writer_schema, compression="snappy")
+            elif arrow.schema != writer_schema:
+                arrow = arrow.cast(writer_schema, safe=False)
+            writer.write_table(arrow)
+            del arrow
+            gc.collect()
+            print(f"  [{min(start + chunk_days, total):>3}/{total}] days processed")
+    finally:
+        if writer is not None:
+            writer.close()
+
     return output_path
 
 
 def main():
-    output = process_data()
+    chunk_days = int(os.getenv("PREPROCESS_CHUNK_DAYS", "30"))
+    output = process_data(chunk_days=chunk_days)
     print(f"Processed data written to {output}")
 
 
