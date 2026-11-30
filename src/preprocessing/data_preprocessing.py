@@ -6,11 +6,11 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from eda.data_utils import KEEP, TARGET, convert_csv_to_parquet, get_parquet_columns, load_flights
+
 
 LABEL = "ARR_DELAY_SEVERITY"
 CLASSES = ["on_time", "moderate_delay", "severe_delay"]
@@ -18,7 +18,6 @@ ROTATION_FEATURES = [
     "LEG_NUM_DAY",
     "LEGS_TODAY",
     "SCHED_TURNAROUND_MIN",
-    "TIGHT_TURNAROUND",
     "CUM_ELAPSED_TIME",
     "CUM_DISTANCE",
     "PREV_LEG_ELAPSED_TIME",
@@ -42,20 +41,6 @@ TIME_FEATURES = [
     "THANKSGIVING_WINDOW",
     "CHRISTMAS_WINDOW",
 ]
-SCHEDULE_FEATURES = [
-    "IMPLIED_SPEED_MPH",
-    "IS_OVERNIGHT",
-    "NET_TZ_SHIFT_MIN",
-    "ROUTE",
-    "CARRIER_ORIGIN",
-    "CARRIER_DEST",
-]
-CONGESTION_FEATURES = [
-    "ORIGIN_DEP_HOUR_VOL",
-    "DEST_ARR_HOUR_VOL",
-    "ORIGIN_TOTAL_HOUR_OPS",
-    "CARRIER_ORIGIN_HOUR_VOL",
-]
 MODEL_FEATURES = [
     "MONTH",
     "DAY_OF_MONTH",
@@ -67,7 +52,8 @@ MODEL_FEATURES = [
     "CRS_ARR_TIME_MINUTES",
     "CRS_ELAPSED_TIME",
     "DISTANCE",
-] + TIME_FEATURES + SCHEDULE_FEATURES + CONGESTION_FEATURES + ROTATION_FEATURES
+] + TIME_FEATURES + ROTATION_FEATURES
+# YEAR is kept only so training can split 2022 (train) / 2023 (test); it is not a model feature.
 OUTPUT_COLUMNS = MODEL_FEATURES + ["YEAR", LABEL]
 CSV_PATH = PROJECT_ROOT / "data" / "data.csv"
 PARQUET_PATH = PROJECT_ROOT / "data" / "data.parquet"
@@ -84,6 +70,7 @@ def hhmm_to_minutes(values):
 
 
 def add_time_features(flights):
+    """Cyclical time, weekend/evening-bank and US holiday-window flags (all schedule-derived)."""
     df = flights
     hour = df["CRS_DEP_TIME_MINUTES"] / 60.0
     df["HOUR_SIN"] = np.sin(2 * np.pi * hour / 24.0).astype("float32")
@@ -106,72 +93,11 @@ def add_time_features(flights):
     return df
 
 
-def add_schedule_features(flights):
-    df = flights
-    elapsed = df["CRS_ELAPSED_TIME"].astype("float32")
-    dist = df["DISTANCE"].astype("float32")
-    dep = df["CRS_DEP_TIME_MINUTES"].astype("float32")
-    arr = df["CRS_ARR_TIME_MINUTES"].astype("float32")
-
-    df["IMPLIED_SPEED_MPH"] = np.where(elapsed > 0, dist / (elapsed / 60.0), np.nan).astype("float32")
-    df["IS_OVERNIGHT"] = (arr < dep).astype("float32")
-    df["NET_TZ_SHIFT_MIN"] = ((((arr - dep) - elapsed + 720.0) % 1440.0) - 720.0).astype("float32")
-
-    origin_s = df["ORIGIN"].astype("string")
-    dest_s = df["DEST"].astype("string")
-    carrier_s = df["OP_UNIQUE_CARRIER"].astype("string")
-    df["ROUTE"] = (origin_s + "_" + dest_s).astype("category")
-    df["CARRIER_ORIGIN"] = (carrier_s + "_" + origin_s).astype("category")
-    df["CARRIER_DEST"] = (carrier_s + "_" + dest_s).astype("category")
-    return df
-
-
-def add_congestion_features(flights):
-    df = flights
-    df["_dep_h"] = df["CRS_DEP_TIME_MINUTES"].floordiv(60).astype("float32")
-    df["_arr_h"] = df["CRS_ARR_TIME_MINUTES"].floordiv(60).astype("float32")
-
-    df["ORIGIN_DEP_HOUR_VOL"] = (
-        df.groupby(["ORIGIN", "FL_DATE", "_dep_h"], sort=False, observed=True)["CRS_DEP_TIME_MINUTES"]
-        .transform("size")
-        .astype("float32")
-    )
-    df["DEST_ARR_HOUR_VOL"] = (
-        df.groupby(["DEST", "FL_DATE", "_arr_h"], sort=False, observed=True)["CRS_ARR_TIME_MINUTES"]
-        .transform("size")
-        .astype("float32")
-    )
-    df["CARRIER_ORIGIN_HOUR_VOL"] = (
-        df.groupby(["OP_UNIQUE_CARRIER", "ORIGIN", "FL_DATE", "_dep_h"], sort=False, observed=True)["CRS_DEP_TIME_MINUTES"]
-        .transform("size")
-        .astype("float32")
-    )
-
-    arr_vol = (
-        df.groupby(["DEST", "FL_DATE", "_arr_h"], sort=False, observed=True)
-        .size()
-        .rename("_origin_arr_vol")
-    )
-    arr_vol.index.names = ["ORIGIN", "FL_DATE", "_dep_h"]
-    origin_arr_vol = (
-        df[["ORIGIN", "FL_DATE", "_dep_h"]]
-        .merge(arr_vol, on=["ORIGIN", "FL_DATE", "_dep_h"], how="left", sort=False)["_origin_arr_vol"]
-        .fillna(0.0)
-        .to_numpy(dtype="float32")
-    )
-    df["ORIGIN_TOTAL_HOUR_OPS"] = (df["ORIGIN_DEP_HOUR_VOL"].to_numpy(dtype="float32") + origin_arr_vol).astype("float32")
-
-    return df.drop(columns=["_dep_h", "_arr_h"])
-
-
 def add_rotation_features(flights):
+    """Reconstruct each aircraft's day from TAIL_NUM + FL_DATE + scheduled departure."""
     df = flights.copy()
     raw_tail = df["TAIL_NUM"] if "TAIL_NUM" in df else pd.Series(np.nan, index=df.index)
-    df = (
-        df.sort_values(["TAIL_NUM", "FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last")
-        if "TAIL_NUM" in df
-        else df.sort_values(["FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last")
-    )
+    df = df.sort_values(["TAIL_NUM", "FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last") if "TAIL_NUM" in df else df.sort_values(["FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last")
     tail = raw_tail.reindex(df.index).astype("object")
     tail = tail.where(tail.notna(), pd.Series([f"__row_{i}" for i in range(len(tail))], index=df.index))
     date = df["FL_DATE"].astype("object").where(df["FL_DATE"].notna(), "__nodate")
@@ -187,9 +113,6 @@ def add_rotation_features(flights):
     df["LEG_NUM_DAY"] = (g.cumcount() + 1).astype("int16")
     df["LEGS_TODAY"] = g["CRS_DEP_TIME_MINUTES"].transform("size").astype("int16")
     df["SCHED_TURNAROUND_MIN"] = (df["CRS_DEP_TIME_MINUTES"] - prev_arr).astype("float32")
-    tight = (df["SCHED_TURNAROUND_MIN"] < 45.0).astype("float32")
-    tight[df["SCHED_TURNAROUND_MIN"].isna()] = np.nan
-    df["TIGHT_TURNAROUND"] = tight
     df["CUM_ELAPSED_TIME"] = (g["CRS_ELAPSED_TIME"].cumsum() - df["CRS_ELAPSED_TIME"]).astype("float32")
     df["CUM_DISTANCE"] = (g["DISTANCE"].cumsum() - df["DISTANCE"]).astype("float32")
     df["PREV_LEG_ELAPSED_TIME"] = prev_elapsed.astype("float32")
@@ -234,11 +157,10 @@ def build_training_data(flights, verbose=True):
     ]
     report(f"Removed rows with invalid scheduled times: {before - len(flights):,}")
 
+    before = len(flights)
     flights = add_time_features(flights)
-    flights = add_schedule_features(flights)
-    flights = add_congestion_features(flights)
     flights = add_rotation_features(flights)
-    report(f"Built time, schedule, congestion, and rotation features on {len(flights):,} rows")
+    report(f"Built time + aircraft rotation features on {len(flights):,} rows")
 
     flights[LABEL] = pd.cut(
         flights[TARGET],
@@ -248,6 +170,8 @@ def build_training_data(flights, verbose=True):
     )
     flights[LABEL] = flights[LABEL].cat.reorder_categories(CLASSES, ordered=True)
 
+    # Rotation features are legitimately NaN on the first leg of a day, so only the
+    # base outputs must be complete; LightGBM handles the rotation NaNs.
     required_outputs = [c for c in OUTPUT_COLUMNS if c not in ROTATION_FEATURES]
     missing_features = flights[required_outputs].isna().any(axis=1)
     report(f"Removed rows with missing output values: {missing_features.sum():,}")
@@ -259,8 +183,8 @@ def build_training_data(flights, verbose=True):
 def process_data(csv_path=CSV_PATH, parquet_path=None, output_path=TRAIN_PATH, chunk_days=30):
     """Build train_flights.parquet block by block (whole days), so peak RAM stays bounded.
 
-    Each block contains complete FL_DATEs, which is what rotation (tail-day groups) and
-    congestion (airport-date-hour counts) require to stay correct across blocks.
+    Each block contains complete FL_DATEs, which is what rotation (tail-day groups) needs
+    to stay correct across blocks.
     """
     parquet_path = parquet_path or PARQUET_PATH
     if not Path(parquet_path).exists() or not set(KEEP).issubset(get_parquet_columns(parquet_path)):
