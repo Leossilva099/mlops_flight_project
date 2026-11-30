@@ -30,7 +30,6 @@ def hhmm_to_minutes(values):
 
 
 def add_time_features(out, raw):
-    """Same cyclical time + weekend/evening-bank/holiday-window features as preprocessing."""
     df = out.copy()
     dates = pd.to_datetime(raw["FL_DATE"], errors="coerce") if "FL_DATE" in raw else pd.Series(pd.NaT, index=raw.index)
     hour = df["CRS_DEP_TIME_MINUTES"] / 60.0
@@ -57,7 +56,6 @@ def add_time_features(out, raw):
 
 
 def add_rotation_features(out, raw):
-    """Best-effort aircraft rotation from the records in this request (grouped by tail + date)."""
     df = out.copy()
     tail = raw["TAIL_NUM"].astype("object") if "TAIL_NUM" in raw else pd.Series(np.nan, index=raw.index)
     date = raw["FL_DATE"].astype("object") if "FL_DATE" in raw else pd.Series(np.nan, index=raw.index)

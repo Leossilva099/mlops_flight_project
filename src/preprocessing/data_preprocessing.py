@@ -53,7 +53,7 @@ MODEL_FEATURES = [
     "CRS_ELAPSED_TIME",
     "DISTANCE",
 ] + TIME_FEATURES + ROTATION_FEATURES
-# YEAR is kept only so training can split 2022 (train) / 2023 (test); it is not a model feature.
+
 OUTPUT_COLUMNS = MODEL_FEATURES + ["YEAR", LABEL]
 CSV_PATH = PROJECT_ROOT / "data" / "data.csv"
 PARQUET_PATH = PROJECT_ROOT / "data" / "data.parquet"
@@ -70,7 +70,6 @@ def hhmm_to_minutes(values):
 
 
 def add_time_features(flights):
-    """Cyclical time, weekend/evening-bank and US holiday-window flags (all schedule-derived)."""
     df = flights
     hour = df["CRS_DEP_TIME_MINUTES"] / 60.0
     df["HOUR_SIN"] = np.sin(2 * np.pi * hour / 24.0).astype("float32")
@@ -94,7 +93,6 @@ def add_time_features(flights):
 
 
 def add_rotation_features(flights):
-    """Reconstruct each aircraft's day from TAIL_NUM + FL_DATE + scheduled departure."""
     df = flights.copy()
     raw_tail = df["TAIL_NUM"] if "TAIL_NUM" in df else pd.Series(np.nan, index=df.index)
     df = df.sort_values(["TAIL_NUM", "FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last") if "TAIL_NUM" in df else df.sort_values(["FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last")
@@ -170,8 +168,6 @@ def build_training_data(flights, verbose=True):
     )
     flights[LABEL] = flights[LABEL].cat.reorder_categories(CLASSES, ordered=True)
 
-    # Rotation features are legitimately NaN on the first leg of a day, so only the
-    # base outputs must be complete; LightGBM handles the rotation NaNs.
     required_outputs = [c for c in OUTPUT_COLUMNS if c not in ROTATION_FEATURES]
     missing_features = flights[required_outputs].isna().any(axis=1)
     report(f"Removed rows with missing output values: {missing_features.sum():,}")
@@ -181,11 +177,6 @@ def build_training_data(flights, verbose=True):
 
 
 def process_data(csv_path=CSV_PATH, parquet_path=None, output_path=TRAIN_PATH, chunk_days=30):
-    """Build train_flights.parquet block by block (whole days), so peak RAM stays bounded.
-
-    Each block contains complete FL_DATEs, which is what rotation (tail-day groups) needs
-    to stay correct across blocks.
-    """
     parquet_path = parquet_path or PARQUET_PATH
     if not Path(parquet_path).exists() or not set(KEEP).issubset(get_parquet_columns(parquet_path)):
         convert_csv_to_parquet(csv_path, parquet_path)
@@ -214,8 +205,7 @@ def process_data(csv_path=CSV_PATH, parquet_path=None, output_path=TRAIN_PATH, c
                 del processed
                 continue
 
-            # Write categoricals as plain strings; training re-casts CATEGORICAL_COLS. This keeps
-            # every block's schema identical so one ParquetWriter can append them all.
+            
             for column in processed.columns:
                 if str(processed[column].dtype) == "category":
                     processed[column] = processed[column].astype("object")

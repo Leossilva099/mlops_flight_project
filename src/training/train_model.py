@@ -54,7 +54,7 @@ TARGET = "ARR_DELAY_SEVERITY"  # on_time < 15 min, moderate_delay 15-59, severe_
 BALANCE_STRATEGY = os.getenv("BALANCE_STRATEGY", "none").lower()
 if BALANCE_STRATEGY not in ("undersample", "none"):
     raise EnvironmentError(f"BALANCE_STRATEGY must be 'undersample' or 'none', got {BALANCE_STRATEGY!r}")
-UNDERSAMPLE_RATIO = float(os.getenv("UNDERSAMPLE_RATIO", "1.0"))
+UNDERSAMPLE_RATIO = float(os.getenv("UNDERSAMPLE_RATIO", "1"))
 # Balanced data makes class_weight redundant; keep it only when not resampling (env CLASS_WEIGHT overrides).
 _cw = os.getenv("CLASS_WEIGHT", "none" if BALANCE_STRATEGY == "undersample" else "balanced").lower()
 CLASS_WEIGHT = None if _cw == "none" else _cw
