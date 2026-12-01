@@ -41,6 +41,9 @@ TIME_FEATURES = [
     "THANKSGIVING_WINDOW",
     "CHRISTMAS_WINDOW",
 ]
+# Rotation features depend on other flights of the same tail in the request; the leaderboard
+# sends sparse samples, so they are unreliable at serving. Keep the code, disable by default.
+USE_ROTATION_FEATURES = False
 MODEL_FEATURES = [
     "MONTH",
     "DAY_OF_MONTH",
@@ -52,7 +55,7 @@ MODEL_FEATURES = [
     "CRS_ARR_TIME_MINUTES",
     "CRS_ELAPSED_TIME",
     "DISTANCE",
-] + TIME_FEATURES + ROTATION_FEATURES
+] + TIME_FEATURES + (ROTATION_FEATURES if USE_ROTATION_FEATURES else [])
 
 OUTPUT_COLUMNS = MODEL_FEATURES + ["YEAR", LABEL]
 CSV_PATH = PROJECT_ROOT / "data" / "data.csv"
@@ -157,8 +160,9 @@ def build_training_data(flights, verbose=True):
 
     before = len(flights)
     flights = add_time_features(flights)
-    flights = add_rotation_features(flights)
-    report(f"Built time + aircraft rotation features on {len(flights):,} rows")
+    if USE_ROTATION_FEATURES:
+        flights = add_rotation_features(flights)
+    report(f"Built time{' + rotation' if USE_ROTATION_FEATURES else ''} features on {len(flights):,} rows")
 
     flights[LABEL] = pd.cut(
         flights[TARGET],

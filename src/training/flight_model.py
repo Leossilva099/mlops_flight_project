@@ -9,7 +9,10 @@ import numpy as np
 import pandas as pd
 
 CLASS_NAMES = ["on_time", "moderate_delay", "severe_delay"]
-CATEGORICAL_COLS = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST", "PREV_LEG_ORIGIN", "PREV_LEG_DEST"]
+# Rotation features are disabled in the model: the leaderboard sends sparse samples, so the
+# tail-day groups are incomplete at serving and these features degenerate to NaN/1.
+USE_ROTATION_FEATURES = False
+CATEGORICAL_COLS = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST"] + (["PREV_LEG_ORIGIN", "PREV_LEG_DEST"] if USE_ROTATION_FEATURES else [])
 TIME_FEATURES = ["HOUR_SIN", "HOUR_COS", "DOW_SIN", "DOW_COS", "MONTH_SIN", "MONTH_COS",
                  "DOY_SIN", "DOY_COS", "IS_WEEKEND", "EVENING_BANK", "JULY4_WINDOW",
                  "THANKSGIVING_WINDOW", "CHRISTMAS_WINDOW"]
@@ -17,7 +20,7 @@ ROTATION_FEATURES = ["LEG_NUM_DAY", "LEGS_TODAY", "SCHED_TURNAROUND_MIN", "CUM_E
                      "CUM_DISTANCE", "PREV_LEG_ELAPSED_TIME", "PREV_LEG_ORIGIN", "PREV_LEG_DEST",
                      "PREV_LEG_DISTANCE", "REPOSITIONED"]
 MODEL_FEATURES = ["MONTH", "DAY_OF_MONTH", "DAY_OF_WEEK", "OP_UNIQUE_CARRIER", "ORIGIN", "DEST",
-                  "CRS_DEP_TIME_MINUTES", "CRS_ARR_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"] + TIME_FEATURES + ROTATION_FEATURES
+                  "CRS_DEP_TIME_MINUTES", "CRS_ARR_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"] + TIME_FEATURES + (ROTATION_FEATURES if USE_ROTATION_FEATURES else [])
 
 
 def hhmm_to_minutes(values):
@@ -104,7 +107,8 @@ def to_model_frame(raw, categories):
     out["CRS_ARR_TIME_MINUTES"] = hhmm_to_minutes(col("CRS_ARR_TIME"))
 
     out = add_time_features(out, raw)
-    out = add_rotation_features(out, raw)
+    if USE_ROTATION_FEATURES:
+        out = add_rotation_features(out, raw)
 
     for c in CATEGORICAL_COLS:
         source = out[c] if c in out.columns else col(c)
