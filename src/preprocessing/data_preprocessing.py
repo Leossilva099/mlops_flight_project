@@ -1,5 +1,6 @@
 from pathlib import Path
 import gc
+import json
 import os
 import sys
 import numpy as np
@@ -41,6 +42,8 @@ TIME_FEATURES = [
     "THANKSGIVING_WINDOW",
     "CHRISTMAS_WINDOW",
 ]
+USE_ROTATION_FEATURES = False
+LOOKUP_FEATURES = ["ORIGIN_DEP_HOUR_VOL", "DEST_ARR_HOUR_VOL", "SCHED_PADDING_MIN"]
 MODEL_FEATURES = [
     "MONTH",
     "DAY_OF_MONTH",
@@ -52,12 +55,13 @@ MODEL_FEATURES = [
     "CRS_ARR_TIME_MINUTES",
     "CRS_ELAPSED_TIME",
     "DISTANCE",
-] + TIME_FEATURES + ROTATION_FEATURES
+] + TIME_FEATURES + LOOKUP_FEATURES + (ROTATION_FEATURES if USE_ROTATION_FEATURES else [])
 
 OUTPUT_COLUMNS = MODEL_FEATURES + ["YEAR", LABEL]
 CSV_PATH = PROJECT_ROOT / "data" / "data.csv"
 PARQUET_PATH = PROJECT_ROOT / "data" / "data.parquet"
 TRAIN_PATH = PROJECT_ROOT / "data" / "train_flights.parquet"
+LOOKUPS_PATH = PROJECT_ROOT / "data" / "lookups.json"
 
 
 def hhmm_to_minutes(values):
@@ -67,6 +71,93 @@ def hhmm_to_minutes(values):
     minutes = values.mod(100)
     valid = hours.between(0, 23) & minutes.between(0, 59)
     return (hours * 60 + minutes).where(valid).astype("float32")
+
+
+def build_lookups(parquet_path, min_route=10, min_month=30):
+    reader = pq.ParquetFile(parquet_path)
+    cols = ["FL_DATE", "MONTH", "DAY_OF_WEEK", "ORIGIN", "DEST", "CRS_DEP_TIME", "CRS_ARR_TIME", "CRS_ELAPSED_TIME"]
+    dep_counts, arr_counts, month_sum, route_sum = {}, {}, {}, {}
+    gsum, gcount = 0.0, 0
+    dates_by_dow = {}
+
+    for batch in reader.iter_batches(batch_size=200_000, columns=cols):
+        b = batch.to_pandas()
+        b = b[b["FL_DATE"].dt.year == 2022]
+        if b.empty:
+            continue
+        b = b.assign(
+            dep_h=(hhmm_to_minutes(b["CRS_DEP_TIME"]) // 60),
+            arr_h=(hhmm_to_minutes(b["CRS_ARR_TIME"]) // 60),
+        )
+        b = b[b["dep_h"].notna() & b["arr_h"].notna() & b["CRS_ELAPSED_TIME"].notna()]
+        for (o, dow, h), v in b.groupby(["ORIGIN", "DAY_OF_WEEK", "dep_h"]).size().items():
+            dep_counts[(o, int(dow), int(h))] = dep_counts.get((o, int(dow), int(h)), 0) + int(v)
+        for (d, dow, h), v in b.groupby(["DEST", "DAY_OF_WEEK", "arr_h"]).size().items():
+            arr_counts[(d, int(dow), int(h))] = arr_counts.get((d, int(dow), int(h)), 0) + int(v)
+        for (o, d, m), row in b.groupby(["ORIGIN", "DEST", "MONTH"])["CRS_ELAPSED_TIME"].agg(["sum", "count"]).iterrows():
+            s, c = float(row["sum"]), int(row["count"])
+            prev = month_sum.get((o, d, int(m)), (0.0, 0))
+            month_sum[(o, d, int(m))] = (prev[0] + s, prev[1] + c)
+        for (o, d), row in b.groupby(["ORIGIN", "DEST"])["CRS_ELAPSED_TIME"].agg(["sum", "count"]).iterrows():
+            s, c = float(row["sum"]), int(row["count"])
+            prev = route_sum.get((o, d), (0.0, 0))
+            route_sum[(o, d)] = (prev[0] + s, prev[1] + c)
+        gsum += float(b["CRS_ELAPSED_TIME"].sum())
+        gcount += int(len(b))
+        for dow, date in b[["DAY_OF_WEEK", "FL_DATE"]].drop_duplicates().itertuples(index=False):
+            dates_by_dow.setdefault(int(dow), set()).add(date)
+
+    n_dates = {dow: len(dates) for dow, dates in dates_by_dow.items()}
+    total_dates = sum(n_dates.values()) or 1
+
+    def key(*parts):
+        return "|".join(str(p) for p in parts)
+
+    return {
+        "vol_dep": {key(o, dow, h): c / n_dates.get(dow, 1) for (o, dow, h), c in dep_counts.items()},
+        "vol_arr": {key(d, dow, h): c / n_dates.get(dow, 1) for (d, dow, h), c in arr_counts.items()},
+        "vol_dep_global": sum(dep_counts.values()) / (total_dates * 24),
+        "vol_arr_global": sum(arr_counts.values()) / (total_dates * 24),
+        "elapsed_month": {key(o, d, m): s / c for (o, d, m), (s, c) in month_sum.items() if c >= min_month},
+        "elapsed_route": {key(o, d): s / c for (o, d), (s, c) in route_sum.items() if c >= min_route},
+        "elapsed_global": (gsum / gcount) if gcount else 0.0,
+    }
+
+
+def apply_lookup_features(df, lookups):
+    dep_h = (df["CRS_DEP_TIME_MINUTES"].to_numpy() // 60)
+    arr_h = (df["CRS_ARR_TIME_MINUTES"].to_numpy() // 60)
+    origin = df["ORIGIN"].astype(str).to_numpy()
+    dest = df["DEST"].astype(str).to_numpy()
+    dow = df["DAY_OF_WEEK"].to_numpy()
+    month = df["MONTH"].to_numpy()
+    elapsed = df["CRS_ELAPSED_TIME"].to_numpy()
+    vol_dep, vol_arr = lookups["vol_dep"], lookups["vol_arr"]
+    em, er, eg = lookups["elapsed_month"], lookups["elapsed_route"], lookups["elapsed_global"]
+
+    dep_vals, arr_vals, pad_vals = [], [], []
+    for i in range(len(df)):
+        hd, ha = dep_h[i], arr_h[i]
+        d = dow[i]
+        if np.isnan(hd) or np.isnan(d):
+            dep_vals.append(lookups["vol_dep_global"])
+        else:
+            dep_vals.append(vol_dep.get(f"{origin[i]}|{int(d)}|{int(hd)}", lookups["vol_dep_global"]))
+        if np.isnan(ha) or np.isnan(d):
+            arr_vals.append(lookups["vol_arr_global"])
+        else:
+            arr_vals.append(vol_arr.get(f"{dest[i]}|{int(d)}|{int(ha)}", lookups["vol_arr_global"]))
+        m = month[i]
+        base = em.get(f"{origin[i]}|{dest[i]}|{int(m)}") if not np.isnan(m) else None
+        if base is None:
+            base = er.get(f"{origin[i]}|{dest[i]}", eg)
+        e = elapsed[i]
+        pad_vals.append(np.nan if np.isnan(e) else e - base)
+
+    df["ORIGIN_DEP_HOUR_VOL"] = np.asarray(dep_vals, dtype="float32")
+    df["DEST_ARR_HOUR_VOL"] = np.asarray(arr_vals, dtype="float32")
+    df["SCHED_PADDING_MIN"] = np.asarray(pad_vals, dtype="float32")
+    return df
 
 
 def add_time_features(flights):
@@ -124,7 +215,7 @@ def add_rotation_features(flights):
     return df.drop(columns=["_tail", "_date"]).sort_index()
 
 
-def build_training_data(flights, verbose=True):
+def build_training_data(flights, verbose=True, lookups=None):
     def report(message):
         if verbose:
             print(message)
@@ -157,8 +248,14 @@ def build_training_data(flights, verbose=True):
 
     before = len(flights)
     flights = add_time_features(flights)
-    flights = add_rotation_features(flights)
-    report(f"Built time + aircraft rotation features on {len(flights):,} rows")
+    if lookups:
+        flights = apply_lookup_features(flights, lookups)
+    else:
+        for c in LOOKUP_FEATURES:
+            flights[c] = np.nan
+    if USE_ROTATION_FEATURES:
+        flights = add_rotation_features(flights)
+    report(f"Built time{' + lookup' if lookups else ''}{' + rotation' if USE_ROTATION_FEATURES else ''} features on {len(flights):,} rows")
 
     flights[LABEL] = pd.cut(
         flights[TARGET],
@@ -168,7 +265,7 @@ def build_training_data(flights, verbose=True):
     )
     flights[LABEL] = flights[LABEL].cat.reorder_categories(CLASSES, ordered=True)
 
-    required_outputs = [c for c in OUTPUT_COLUMNS if c not in ROTATION_FEATURES]
+    required_outputs = [c for c in OUTPUT_COLUMNS if c not in ROTATION_FEATURES and c not in LOOKUP_FEATURES]
     missing_features = flights[required_outputs].isna().any(axis=1)
     report(f"Removed rows with missing output values: {missing_features.sum():,}")
     flights = flights.loc[~missing_features]
@@ -186,6 +283,11 @@ def process_data(csv_path=CSV_PATH, parquet_path=None, output_path=TRAIN_PATH, c
     del dates
     gc.collect()
 
+    lookups = build_lookups(parquet_path)
+    Path(LOOKUPS_PATH).parent.mkdir(parents=True, exist_ok=True)
+    Path(LOOKUPS_PATH).write_text(json.dumps(lookups))
+    print(f"  lookups written to {LOOKUPS_PATH} ({len(lookups['vol_dep'])} dep keys)")
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     Path(output_path).unlink(missing_ok=True)
     writer, writer_schema = None, None
@@ -198,7 +300,7 @@ def process_data(csv_path=CSV_PATH, parquet_path=None, output_path=TRAIN_PATH, c
             chunk = table.to_pandas()
             del table
 
-            processed = build_training_data(chunk, verbose=False)
+            processed = build_training_data(chunk, verbose=False, lookups=lookups)
             del chunk
             gc.collect()
             if processed.empty:

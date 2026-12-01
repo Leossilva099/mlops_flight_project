@@ -9,15 +9,18 @@ import numpy as np
 import pandas as pd
 
 CLASS_NAMES = ["on_time", "moderate_delay", "severe_delay"]
-CATEGORICAL_COLS = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST", "PREV_LEG_ORIGIN", "PREV_LEG_DEST"]
+USE_ROTATION_FEATURES = False
+CATEGORICAL_COLS = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST"] + (["PREV_LEG_ORIGIN", "PREV_LEG_DEST"] if USE_ROTATION_FEATURES else [])
 TIME_FEATURES = ["HOUR_SIN", "HOUR_COS", "DOW_SIN", "DOW_COS", "MONTH_SIN", "MONTH_COS",
                  "DOY_SIN", "DOY_COS", "IS_WEEKEND", "EVENING_BANK", "JULY4_WINDOW",
                  "THANKSGIVING_WINDOW", "CHRISTMAS_WINDOW"]
+LOOKUP_FEATURES = ["ORIGIN_DEP_HOUR_VOL", "DEST_ARR_HOUR_VOL", "SCHED_PADDING_MIN"]
+TE_FEATURES = ["TE_ROUTE_MOD", "TE_ROUTE_SEV", "TE_ORIGIN_HOUR_MOD", "TE_ORIGIN_HOUR_SEV"]
 ROTATION_FEATURES = ["LEG_NUM_DAY", "LEGS_TODAY", "SCHED_TURNAROUND_MIN", "CUM_ELAPSED_TIME",
                      "CUM_DISTANCE", "PREV_LEG_ELAPSED_TIME", "PREV_LEG_ORIGIN", "PREV_LEG_DEST",
                      "PREV_LEG_DISTANCE", "REPOSITIONED"]
 MODEL_FEATURES = ["MONTH", "DAY_OF_MONTH", "DAY_OF_WEEK", "OP_UNIQUE_CARRIER", "ORIGIN", "DEST",
-                  "CRS_DEP_TIME_MINUTES", "CRS_ARR_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"] + TIME_FEATURES + ROTATION_FEATURES
+                  "CRS_DEP_TIME_MINUTES", "CRS_ARR_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"] + TIME_FEATURES + LOOKUP_FEATURES + TE_FEATURES + (ROTATION_FEATURES if USE_ROTATION_FEATURES else [])
 
 
 def hhmm_to_minutes(values):
@@ -55,6 +58,66 @@ def add_time_features(out, raw):
     return df
 
 
+def add_te_features(out, raw, te):
+    df = out
+    if not te:
+        for c in TE_FEATURES:
+            df[c] = np.nan
+        return df
+    dep = df["CRS_DEP_TIME_MINUTES"].to_numpy()
+    origin = raw["ORIGIN"].astype(str).to_numpy() if "ORIGIN" in raw else np.array([""] * len(df), dtype=object)
+    dest = raw["DEST"].astype(str).to_numpy() if "DEST" in raw else np.array([""] * len(df), dtype=object)
+    route, route_prior = te["route"], te["route_prior"]
+    oh, oh_prior = te["oh"], te["oh_prior"]
+    rmod, rsev, omod, osev = [], [], [], []
+    for i in range(len(df)):
+        rk = f"{origin[i]}|{dest[i]}"
+        h = dep[i] / 60.0
+        ok = None if np.isnan(h) else f"{origin[i]}|{int(h)}"
+        rv = route.get(rk, route_prior)
+        ov = oh.get(ok, oh_prior) if ok is not None else oh_prior
+        rmod.append(rv[0]); rsev.append(rv[1]); omod.append(ov[0]); osev.append(ov[1])
+    df["TE_ROUTE_MOD"] = np.asarray(rmod, dtype="float32")
+    df["TE_ROUTE_SEV"] = np.asarray(rsev, dtype="float32")
+    df["TE_ORIGIN_HOUR_MOD"] = np.asarray(omod, dtype="float32")
+    df["TE_ORIGIN_HOUR_SEV"] = np.asarray(osev, dtype="float32")
+    return df
+
+
+def add_lookup_features(out, raw, lookups):
+    df = out
+    if not lookups:
+        for c in LOOKUP_FEATURES:
+            df[c] = np.nan
+        return df
+    dep = df["CRS_DEP_TIME_MINUTES"].to_numpy()
+    arr = df["CRS_ARR_TIME_MINUTES"].to_numpy()
+    elapsed = df["CRS_ELAPSED_TIME"].to_numpy()
+    origin = raw["ORIGIN"].astype(str).to_numpy() if "ORIGIN" in raw else np.array([""] * len(df), dtype=object)
+    dest = raw["DEST"].astype(str).to_numpy() if "DEST" in raw else np.array([""] * len(df), dtype=object)
+    dow = pd.to_numeric(raw["DAY_OF_WEEK"], errors="coerce").to_numpy() if "DAY_OF_WEEK" in raw else np.full(len(df), np.nan)
+    month = pd.to_numeric(raw["MONTH"], errors="coerce").to_numpy() if "MONTH" in raw else np.full(len(df), np.nan)
+    vd, va = lookups["vol_dep"], lookups["vol_arr"]
+    em, er, eg = lookups["elapsed_month"], lookups["elapsed_route"], lookups["elapsed_global"]
+    gd, ga = lookups["vol_dep_global"], lookups["vol_arr_global"]
+
+    depv, arrv, padv = [], [], []
+    for i in range(len(df)):
+        hd, ha = dep[i] / 60.0, arr[i] / 60.0
+        depv.append(gd if (np.isnan(hd) or np.isnan(dow[i])) else vd.get(f"{origin[i]}|{int(dow[i])}|{int(hd)}", gd))
+        arrv.append(ga if (np.isnan(ha) or np.isnan(dow[i])) else va.get(f"{dest[i]}|{int(dow[i])}|{int(ha)}", ga))
+        base = em.get(f"{origin[i]}|{dest[i]}|{int(month[i])}") if not np.isnan(month[i]) else None
+        if base is None:
+            base = er.get(f"{origin[i]}|{dest[i]}", eg)
+        e = elapsed[i]
+        padv.append(np.nan if np.isnan(e) else e - base)
+
+    df["ORIGIN_DEP_HOUR_VOL"] = np.asarray(depv, dtype="float32")
+    df["DEST_ARR_HOUR_VOL"] = np.asarray(arrv, dtype="float32")
+    df["SCHED_PADDING_MIN"] = np.asarray(padv, dtype="float32")
+    return df
+
+
 def add_rotation_features(out, raw):
     df = out.copy()
     tail = raw["TAIL_NUM"].astype("object") if "TAIL_NUM" in raw else pd.Series(np.nan, index=raw.index)
@@ -89,7 +152,7 @@ def add_rotation_features(out, raw):
     return df.drop(columns=["_tail", "_date", "_origin", "_dest"]).sort_index()
 
 
-def to_model_frame(raw, categories):
+def to_model_frame(raw, categories, lookups=None, te=None):
     """Raw BTS frame -> the exact feature frame the model was trained on.
 
     Missing columns / bad values become NaN; unseen categories become NaN.
@@ -104,7 +167,10 @@ def to_model_frame(raw, categories):
     out["CRS_ARR_TIME_MINUTES"] = hhmm_to_minutes(col("CRS_ARR_TIME"))
 
     out = add_time_features(out, raw)
-    out = add_rotation_features(out, raw)
+    out = add_lookup_features(out, raw, lookups)
+    out = add_te_features(out, raw, te)
+    if USE_ROTATION_FEATURES:
+        out = add_rotation_features(out, raw)
 
     for c in CATEGORICAL_COLS:
         source = out[c] if c in out.columns else col(c)
@@ -113,11 +179,13 @@ def to_model_frame(raw, categories):
 
 
 class FlightDelayModel(mlflow.pyfunc.PythonModel):
-    def __init__(self, model, categories):
+    def __init__(self, model, categories, lookups=None, te=None):
         self.model = model  # fitted LGBMClassifier; class ids follow CLASS_NAMES
         self.categories = categories  # {categorical col: categories seen in training}
+        self.lookups = lookups or {}
+        self.te = te or {}
 
     def predict(self, context, model_input, params=None):
-        frame = to_model_frame(pd.DataFrame(model_input), self.categories)
+        frame = to_model_frame(pd.DataFrame(model_input), self.categories, self.lookups, self.te)
         ids = np.argmax(self.model.predict_proba(frame), axis=1)
         return [CLASS_NAMES[i] for i in ids]

@@ -59,6 +59,10 @@ jobs:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
           COMMIT_SHA: ${{ env.SHA }}
+          BALANCE_STRATEGY: none
+          CLASS_WEIGHT: none
+          WEIGHT_POWER: "0.75"
+          SAMPLE_FRAC: "0.3"
         run: |
           docker run --rm \
             -v ${{ vars.TRAIN_DATA_DIR }}:/app/data \
@@ -68,6 +72,10 @@ jobs:
             -e MLFLOW_MODEL_NAME \
             -e MLFLOW_EXPERIMENT_NAME \
             -e COMMIT_SHA \
+            -e BALANCE_STRATEGY \
+            -e CLASS_WEIGHT \
+            -e WEIGHT_POWER \
+            -e SAMPLE_FRAC \
             ${{ env.IMAGE_PREFIX }}/training:${{ env.SHA }}
 
       # Start the API (dummy mode until the flight model is integrated)
