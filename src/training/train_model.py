@@ -1,4 +1,5 @@
 """CI-friendly training script for GitHub Actions."""
+import json
 import os
 import platform
 import socket
@@ -292,6 +293,10 @@ def train_model():
     # Categories seen in training: the served model maps anything else to NaN.
     categories = {c: df[c].cat.categories.tolist() for c in CATEGORICAL_COLS}
 
+    lookups_path = Path(FEATURES_PARQUET_PATH).with_name("lookups.json")
+    lookups = json.loads(lookups_path.read_text()) if lookups_path.exists() else {}
+    print(f"Lookups: {'loaded' if lookups else 'missing'} ({lookups_path})")
+
     train_df = df[df["YEAR"] == 2022].drop(columns=["YEAR"])
     test_df = df[df["YEAR"] == 2023].drop(columns=["YEAR"])
 
@@ -439,9 +444,11 @@ def train_model():
                 # the API sends ~35 raw columns and any of them may be NaN/missing.
                 mlflow.pyfunc.log_model(
                     name="model",
-                    python_model=FlightDelayModel(model, categories),
+                    python_model=FlightDelayModel(model, categories, lookups),
                     code_paths=[str(Path(__file__).with_name("flight_model.py"))],
                 )
+                if lookups:
+                    mlflow.log_dict(lookups, "lookups.json")
 
                 sweep_rows.append({
                     "run_id": run.info.run_id, "run_name": run_name, **params,
