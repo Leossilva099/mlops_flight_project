@@ -27,7 +27,7 @@ import matplotlib.pyplot as plt
 import lightgbm as lgb
 import mlflow.pyfunc
 
-from flight_model import CATEGORICAL_COLS, CLASS_NAMES, MODEL_FEATURES, FlightDelayModel
+from flight_model import CATEGORICAL_COLS, CLASS_NAMES, MODEL_FEATURES, TE_FEATURES, FlightDelayModel
 
 
 COMMIT_SHA = os.getenv('COMMIT_SHA')
@@ -83,7 +83,7 @@ HYPERPARAMS = [
 def load_flight_data():
     """Load the preprocessed parquet (built from data.csv if missing), sampling SAMPLE_FRAC per year."""
     path = Path(FEATURES_PARQUET_PATH)
-    required = MODEL_FEATURES + ["YEAR", TARGET]
+    required = [c for c in MODEL_FEATURES if c not in TE_FEATURES] + ["YEAR", TARGET]
     # Rebuild when the parquet is missing or predates a feature-list change (e.g. rotation features).
     if not path.exists() or not set(required).issubset(pq.ParquetFile(path).schema.names):
         sys.path.insert(0, str(PROJECT_ROOT / "src" / "preprocessing"))
@@ -102,6 +102,54 @@ def load_flight_data():
     for col in CATEGORICAL_COLS:
         df[col] = df[col].astype("category")
     return df.reset_index(drop=True)
+
+
+def _te_tables(df_src, keys_src, m=20):
+    """Smoothed P(moderate)/P(severe) per key (m-estimate)."""
+    y_mod = df_src[TARGET].to_numpy() == "moderate_delay"
+    y_sev = df_src[TARGET].to_numpy() == "severe_delay"
+    g_mod = float(y_mod.mean()) if len(y_mod) else 0.0
+    g_sev = float(y_sev.mean()) if len(y_sev) else 0.0
+    tmp = pd.DataFrame({"k": np.asarray(keys_src), "mod": y_mod, "sev": y_sev})
+    agg = tmp.groupby("k").agg(n=("mod", "size"), mod=("mod", "sum"), sev=("sev", "sum"))
+    tables = {k: [(row["mod"] + m * g_mod) / (row["n"] + m), (row["sev"] + m * g_sev) / (row["n"] + m)]
+              for k, row in agg.iterrows()}
+    return tables, [g_mod, g_sev]
+
+
+def add_te_oof(df, m=20):
+    """Out-of-fold target encoding: month-wise OOF for 2022, frozen 2022 map for 2023."""
+    route = (df["ORIGIN"].astype(str) + "|" + df["DEST"].astype(str)).to_numpy()
+    hours = df["CRS_DEP_TIME_MINUTES"].to_numpy() // 60
+    origin = df["ORIGIN"].astype(str).to_numpy()
+    oh = np.array([f"{o}|{int(h)}" if not np.isnan(h) else f"{o}|nan" for o, h in zip(origin, hours)])
+    for c in TE_FEATURES:
+        df[c] = np.nan
+    years, months = df["YEAR"].to_numpy(), df["MONTH"].to_numpy()
+    is22 = years == 2022
+
+    for mon in np.unique(months[is22]):
+        dst = is22 & (months == mon)
+        src = is22 & ~dst
+        rmap, rp = _te_tables(df.loc[src], route[src], m)
+        omap, op = _te_tables(df.loc[src], oh[src], m)
+        idx = np.flatnonzero(dst)
+        mask = pd.Series(dst, index=df.index)
+        df.loc[mask, "TE_ROUTE_MOD"] = [rmap.get(k, rp)[0] for k in route[idx]]
+        df.loc[mask, "TE_ROUTE_SEV"] = [rmap.get(k, rp)[1] for k in route[idx]]
+        df.loc[mask, "TE_ORIGIN_HOUR_MOD"] = [omap.get(k, op)[0] for k in oh[idx]]
+        df.loc[mask, "TE_ORIGIN_HOUR_SEV"] = [omap.get(k, op)[1] for k in oh[idx]]
+
+    rmap, rp = _te_tables(df.loc[is22], route[is22], m)
+    omap, op = _te_tables(df.loc[is22], oh[is22], m)
+    idx = np.flatnonzero(years == 2023)
+    future = pd.Series(years == 2023, index=df.index)
+    df.loc[future, "TE_ROUTE_MOD"] = [rmap.get(k, rp)[0] for k in route[idx]]
+    df.loc[future, "TE_ROUTE_SEV"] = [rmap.get(k, rp)[1] for k in route[idx]]
+    df.loc[future, "TE_ORIGIN_HOUR_MOD"] = [omap.get(k, op)[0] for k in oh[idx]]
+    df.loc[future, "TE_ORIGIN_HOUR_SEV"] = [omap.get(k, op)[1] for k in oh[idx]]
+
+    return df, {"route": rmap, "route_prior": rp, "oh": omap, "oh_prior": op}
 
 
 def balance_indices(y, ratio=1.0, seed=RANDOM_STATE):
@@ -297,10 +345,13 @@ def train_model():
     lookups = json.loads(lookups_path.read_text()) if lookups_path.exists() else {}
     print(f"Lookups: {'loaded' if lookups else 'missing'} ({lookups_path})")
 
+    df, te = add_te_oof(df)
+    print(f"Target encoding: route keys={len(te['route'])}, origin-hour keys={len(te['oh'])}")
+
     train_df = df[df["YEAR"] == 2022].drop(columns=["YEAR"])
     test_df = df[df["YEAR"] == 2023].drop(columns=["YEAR"])
 
-    feature_cols = [c for c in train_df.columns if c != TARGET]
+    feature_cols = list(MODEL_FEATURES)
     X_train, y_train = train_df[feature_cols], label_codes(train_df[TARGET])
     X_test, y_test = test_df[feature_cols], label_codes(test_df[TARGET])
 
@@ -444,11 +495,12 @@ def train_model():
                 # the API sends ~35 raw columns and any of them may be NaN/missing.
                 mlflow.pyfunc.log_model(
                     name="model",
-                    python_model=FlightDelayModel(model, categories, lookups),
+                    python_model=FlightDelayModel(model, categories, lookups, te),
                     code_paths=[str(Path(__file__).with_name("flight_model.py"))],
                 )
                 if lookups:
                     mlflow.log_dict(lookups, "lookups.json")
+                mlflow.log_dict(te, "te.json")
 
                 sweep_rows.append({
                     "run_id": run.info.run_id, "run_name": run_name, **params,

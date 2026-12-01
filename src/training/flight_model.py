@@ -17,11 +17,12 @@ TIME_FEATURES = ["HOUR_SIN", "HOUR_COS", "DOW_SIN", "DOW_COS", "MONTH_SIN", "MON
                  "DOY_SIN", "DOY_COS", "IS_WEEKEND", "EVENING_BANK", "JULY4_WINDOW",
                  "THANKSGIVING_WINDOW", "CHRISTMAS_WINDOW"]
 LOOKUP_FEATURES = ["ORIGIN_DEP_HOUR_VOL", "DEST_ARR_HOUR_VOL", "SCHED_PADDING_MIN"]
+TE_FEATURES = ["TE_ROUTE_MOD", "TE_ROUTE_SEV", "TE_ORIGIN_HOUR_MOD", "TE_ORIGIN_HOUR_SEV"]
 ROTATION_FEATURES = ["LEG_NUM_DAY", "LEGS_TODAY", "SCHED_TURNAROUND_MIN", "CUM_ELAPSED_TIME",
                      "CUM_DISTANCE", "PREV_LEG_ELAPSED_TIME", "PREV_LEG_ORIGIN", "PREV_LEG_DEST",
                      "PREV_LEG_DISTANCE", "REPOSITIONED"]
 MODEL_FEATURES = ["MONTH", "DAY_OF_MONTH", "DAY_OF_WEEK", "OP_UNIQUE_CARRIER", "ORIGIN", "DEST",
-                  "CRS_DEP_TIME_MINUTES", "CRS_ARR_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"] + TIME_FEATURES + LOOKUP_FEATURES + (ROTATION_FEATURES if USE_ROTATION_FEATURES else [])
+                  "CRS_DEP_TIME_MINUTES", "CRS_ARR_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"] + TIME_FEATURES + LOOKUP_FEATURES + TE_FEATURES + (ROTATION_FEATURES if USE_ROTATION_FEATURES else [])
 
 
 def hhmm_to_minutes(values):
@@ -56,6 +57,33 @@ def add_time_features(out, raw):
     df["JULY4_WINDOW"] = ((md >= 701) & (md <= 707)).astype("float32")
     df["THANKSGIVING_WINDOW"] = ((md >= 1122) & (md <= 1128)).astype("float32")
     df["CHRISTMAS_WINDOW"] = ((md >= 1220) & (md <= 1231)).astype("float32")
+    return df
+
+
+def add_te_features(out, raw, te):
+    """Out-of-fold target-encoding rates, frozen from 2022; applied per row."""
+    df = out
+    if not te:
+        for c in TE_FEATURES:
+            df[c] = np.nan
+        return df
+    dep = df["CRS_DEP_TIME_MINUTES"].to_numpy()
+    origin = raw["ORIGIN"].astype(str).to_numpy() if "ORIGIN" in raw else np.array([""] * len(df), dtype=object)
+    dest = raw["DEST"].astype(str).to_numpy() if "DEST" in raw else np.array([""] * len(df), dtype=object)
+    route, route_prior = te["route"], te["route_prior"]
+    oh, oh_prior = te["oh"], te["oh_prior"]
+    rmod, rsev, omod, osev = [], [], [], []
+    for i in range(len(df)):
+        rk = f"{origin[i]}|{dest[i]}"
+        h = dep[i] / 60.0
+        ok = None if np.isnan(h) else f"{origin[i]}|{int(h)}"
+        rv = route.get(rk, route_prior)
+        ov = oh.get(ok, oh_prior) if ok is not None else oh_prior
+        rmod.append(rv[0]); rsev.append(rv[1]); omod.append(ov[0]); osev.append(ov[1])
+    df["TE_ROUTE_MOD"] = np.asarray(rmod, dtype="float32")
+    df["TE_ROUTE_SEV"] = np.asarray(rsev, dtype="float32")
+    df["TE_ORIGIN_HOUR_MOD"] = np.asarray(omod, dtype="float32")
+    df["TE_ORIGIN_HOUR_SEV"] = np.asarray(osev, dtype="float32")
     return df
 
 
@@ -128,7 +156,7 @@ def add_rotation_features(out, raw):
     return df.drop(columns=["_tail", "_date", "_origin", "_dest"]).sort_index()
 
 
-def to_model_frame(raw, categories, lookups=None):
+def to_model_frame(raw, categories, lookups=None, te=None):
     """Raw BTS frame -> the exact feature frame the model was trained on.
 
     Missing columns / bad values become NaN; unseen categories become NaN.
@@ -144,6 +172,7 @@ def to_model_frame(raw, categories, lookups=None):
 
     out = add_time_features(out, raw)
     out = add_lookup_features(out, raw, lookups)
+    out = add_te_features(out, raw, te)
     if USE_ROTATION_FEATURES:
         out = add_rotation_features(out, raw)
 
@@ -154,12 +183,13 @@ def to_model_frame(raw, categories, lookups=None):
 
 
 class FlightDelayModel(mlflow.pyfunc.PythonModel):
-    def __init__(self, model, categories, lookups=None):
+    def __init__(self, model, categories, lookups=None, te=None):
         self.model = model  # fitted LGBMClassifier; class ids follow CLASS_NAMES
         self.categories = categories  # {categorical col: categories seen in training}
         self.lookups = lookups or {}  # schedule-only reference tables computed from 2022
+        self.te = te or {}  # out-of-fold target-encoding tables frozen from 2022
 
     def predict(self, context, model_input, params=None):
-        frame = to_model_frame(pd.DataFrame(model_input), self.categories, self.lookups)
+        frame = to_model_frame(pd.DataFrame(model_input), self.categories, self.lookups, self.te)
         ids = np.argmax(self.model.predict_proba(frame), axis=1)
         return [CLASS_NAMES[i] for i in ids]
