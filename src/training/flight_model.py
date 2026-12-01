@@ -9,8 +9,6 @@ import numpy as np
 import pandas as pd
 
 CLASS_NAMES = ["on_time", "moderate_delay", "severe_delay"]
-# Rotation features are disabled in the model: the leaderboard sends sparse samples, so the
-# tail-day groups are incomplete at serving and these features degenerate to NaN/1.
 USE_ROTATION_FEATURES = False
 CATEGORICAL_COLS = ["OP_UNIQUE_CARRIER", "ORIGIN", "DEST"] + (["PREV_LEG_ORIGIN", "PREV_LEG_DEST"] if USE_ROTATION_FEATURES else [])
 TIME_FEATURES = ["HOUR_SIN", "HOUR_COS", "DOW_SIN", "DOW_COS", "MONTH_SIN", "MONTH_COS",
@@ -61,7 +59,6 @@ def add_time_features(out, raw):
 
 
 def add_te_features(out, raw, te):
-    """Out-of-fold target-encoding rates, frozen from 2022; applied per row."""
     df = out
     if not te:
         for c in TE_FEATURES:
@@ -88,7 +85,6 @@ def add_te_features(out, raw, te):
 
 
 def add_lookup_features(out, raw, lookups):
-    """Schedule-only lookups (2022) applied per row; identical maths to preprocessing."""
     df = out
     if not lookups:
         for c in LOOKUP_FEATURES:
@@ -186,8 +182,8 @@ class FlightDelayModel(mlflow.pyfunc.PythonModel):
     def __init__(self, model, categories, lookups=None, te=None):
         self.model = model  # fitted LGBMClassifier; class ids follow CLASS_NAMES
         self.categories = categories  # {categorical col: categories seen in training}
-        self.lookups = lookups or {}  # schedule-only reference tables computed from 2022
-        self.te = te or {}  # out-of-fold target-encoding tables frozen from 2022
+        self.lookups = lookups or {}
+        self.te = te or {}
 
     def predict(self, context, model_input, params=None):
         frame = to_model_frame(pd.DataFrame(model_input), self.categories, self.lookups, self.te)

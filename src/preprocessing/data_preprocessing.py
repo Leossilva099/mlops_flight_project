@@ -42,10 +42,7 @@ TIME_FEATURES = [
     "THANKSGIVING_WINDOW",
     "CHRISTMAS_WINDOW",
 ]
-# Rotation features depend on other flights of the same tail in the request; the leaderboard
-# sends sparse samples, so they are unreliable at serving. Keep the code, disable by default.
 USE_ROTATION_FEATURES = False
-# Schedule-only lookups computed from 2022: available for any single flight at serving.
 LOOKUP_FEATURES = ["ORIGIN_DEP_HOUR_VOL", "DEST_ARR_HOUR_VOL", "SCHED_PADDING_MIN"]
 MODEL_FEATURES = [
     "MONTH",
@@ -77,11 +74,6 @@ def hhmm_to_minutes(values):
 
 
 def build_lookups(parquet_path, min_route=10, min_month=30):
-    """Schedule-only reference tables from 2022 (no target, so no leakage).
-
-    vol_dep/vol_arr: mean flights per (airport, day-of-week, hour) per date.
-    elapsed_route/elapsed_month: mean scheduled block time per route / route+month.
-    """
     reader = pq.ParquetFile(parquet_path)
     cols = ["FL_DATE", "MONTH", "DAY_OF_WEEK", "ORIGIN", "DEST", "CRS_DEP_TIME", "CRS_ARR_TIME", "CRS_ELAPSED_TIME"]
     dep_counts, arr_counts, month_sum, route_sum = {}, {}, {}, {}
@@ -133,7 +125,6 @@ def build_lookups(parquet_path, min_route=10, min_month=30):
 
 
 def apply_lookup_features(df, lookups):
-    """Map schedule-only lookups onto a frame; used identically by training and serving."""
     dep_h = (df["CRS_DEP_TIME_MINUTES"].to_numpy() // 60)
     arr_h = (df["CRS_ARR_TIME_MINUTES"].to_numpy() // 60)
     origin = df["ORIGIN"].astype(str).to_numpy()

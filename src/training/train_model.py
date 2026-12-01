@@ -59,6 +59,8 @@ UNDERSAMPLE_RATIO = float(os.getenv("UNDERSAMPLE_RATIO", "1"))
 # Balanced data makes class_weight redundant; keep it only when not resampling (env CLASS_WEIGHT overrides).
 _cw = os.getenv("CLASS_WEIGHT", "none" if BALANCE_STRATEGY == "undersample" else "balanced").lower()
 CLASS_WEIGHT = None if _cw == "none" else _cw
+# Soft class weights: w = (N / (K * n_c)) ** alpha. 0 = off, 1 = fully balanced, 0.5 = mild.
+WEIGHT_POWER = float(os.getenv("WEIGHT_POWER", "0"))
 RANDOM_STATE = 42
 
 
@@ -368,8 +370,15 @@ def train_model():
         idx = balance_indices(y_train, UNDERSAMPLE_RATIO)
         X_train, y_train, train_df = X_train.iloc[idx], y_train[idx], train_df.iloc[idx]
     train_bal_frac = class_fractions(y_train)
+    counts = np.bincount(y_train, minlength=len(CLASS_NAMES)).astype(float)
+    if WEIGHT_POWER > 0:
+        w = (len(y_train) / (len(CLASS_NAMES) * np.clip(counts, 1, None))) ** WEIGHT_POWER
+        w = w / w.mean()
+        cw = {i: float(x) for i, x in enumerate(w)}
+    else:
+        cw = CLASS_WEIGHT
     print(f"n_train={len(X_train)} after balance_strategy={BALANCE_STRATEGY} (ratio={UNDERSAMPLE_RATIO}); "
-          f"class_weight={CLASS_WEIGHT}")
+          f"class_weight={cw} (weight_power={WEIGHT_POWER})")
     print(f"train class fractions (fit): {dict(zip(CLASS_NAMES, train_bal_frac.round(4).tolist()))}")
 
     # Baseline: always predict the majority class of the ORIGINAL training data.
@@ -415,7 +424,8 @@ def train_model():
         mlflow.log_params({
             "sample_frac": SAMPLE_FRAC,
             "features_parquet_path": FEATURES_PARQUET_PATH,
-            "class_weight": CLASS_WEIGHT,
+            "class_weight": cw,
+            "weight_power": WEIGHT_POWER,
             "balance_strategy": BALANCE_STRATEGY,
             "undersample_ratio": UNDERSAMPLE_RATIO,
             "n_train_original": n_train_original,
@@ -436,7 +446,8 @@ def train_model():
                 mlflow.log_params({
                     **params,
                     "objective": "multiclass",
-                    "class_weight": CLASS_WEIGHT,
+                    "class_weight": cw,
+                    "weight_power": WEIGHT_POWER,
                     "random_state": RANDOM_STATE,
                     "balance_strategy": BALANCE_STRATEGY,
                     "undersample_ratio": UNDERSAMPLE_RATIO,
@@ -455,7 +466,7 @@ def train_model():
                     test_df, name="flights_2023_test", targets=TARGET), context="testing")
 
                 model = lgb.LGBMClassifier(
-                    objective="multiclass", class_weight=CLASS_WEIGHT,
+                    objective="multiclass", class_weight=cw,
                     random_state=RANDOM_STATE, **params,
                 )
 
