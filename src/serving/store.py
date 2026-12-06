@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS predictions (
     prediction    TEXT NOT NULL,
     label         TEXT,
     outcome       TEXT,
-    labeled_at    TEXT
+    labeled_at    TEXT,
+    model_version TEXT
 );
 CREATE INDEX IF NOT EXISTS predictions_request ON predictions (request_id, position);
 CREATE INDEX IF NOT EXISTS predictions_mode_date ON predictions (mode, fl_date);
@@ -65,6 +66,10 @@ class PredictionStore:
         with self._transaction() as conn:
             conn.execute("PRAGMA journal_mode=WAL")  # readers don't block the API's writes
             conn.executescript(SCHEMA)
+            # Databases created before model_version existed: add the column (old rows stay NULL).
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(predictions)")}
+            if "model_version" not in columns:
+                conn.execute("ALTER TABLE predictions ADD COLUMN model_version TEXT")
 
     @contextmanager
     def _transaction(self):
@@ -76,7 +81,8 @@ class PredictionStore:
         finally:
             conn.close()
 
-    def save_predictions(self, request_id: Any, mode: Any, instances: list[Any], labels: list[str]) -> None:
+    def save_predictions(self, request_id: Any, mode: Any, instances: list[Any], labels: list[str],
+                         model_version: str | None = None) -> None:
         now = _now()
         rows = []
         for position, (instance, label) in enumerate(zip(instances, labels)):
@@ -85,12 +91,12 @@ class PredictionStore:
                 _text(request_id), _text(mode), position, now,
                 _text(record.get("FL_DATE")), _text(record.get("OP_UNIQUE_CARRIER")),
                 _text(record.get("ORIGIN")), _text(record.get("DEST")),
-                _json(instance), label,
+                _json(instance), label, model_version,
             ))
         with self._transaction() as conn:
             conn.executemany(
                 "INSERT INTO predictions (request_id, mode, position, predicted_at, fl_date, carrier,"
-                " origin, dest, instance, prediction) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " origin, dest, instance, prediction, model_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
 
