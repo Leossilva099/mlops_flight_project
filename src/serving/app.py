@@ -119,6 +119,18 @@ def _load_model(model_uri: str):
     return mlflow.pyfunc.load_model(model_uri=model_uri)
 
 
+def _model_version(state) -> str | None:
+    """Registry version the alias points to (e.g. "7"), stored with each prediction; None if unknown."""
+    try:
+        from mlflow import MlflowClient
+
+        return str(MlflowClient().get_model_version_by_alias(state.model_name, state.model_alias).version)
+    except Exception:
+        logger.warning("Could not resolve the version behind %s; predictions are stored without it",
+                       _model_uri(state), exc_info=True)
+        return None
+
+
 def _open_store() -> PredictionStore | None:
     path = os.getenv("SERVING_DB_PATH", DEFAULT_DB_PATH)
     try:
@@ -139,15 +151,18 @@ async def lifespan(app: FastAPI):
     state.dummy = os.getenv("SERVING_DUMMY_MODE", "").strip().lower() in TRUE_VALUES
     state.chunk_size = _chunk_size()
     state.model = None
+    state.model_version = None
     state.store = _open_store()
 
     if state.dummy:
         state.model = DummyModel()
+        state.model_version = "dummy"
         logger.info("Dummy mode: every record is classified as on_time; MLflow is not contacted.")
     else:
         try:
             state.model = _load_model(_model_uri(state))
-            logger.info("Loaded model %s", _model_uri(state))
+            state.model_version = _model_version(state)
+            logger.info("Loaded model %s (version %s)", _model_uri(state), state.model_version)
         except Exception:
             # Start anyway so /health can report it; POST /reload retries.
             logger.exception("Could not load model %s at startup", _model_uri(state))
@@ -245,7 +260,8 @@ def classify(body: ClassifyRequest, request: Request):
     # A plain `def` runs in FastAPI's thread pool, so a slow predict does not
     # block the event loop.
     state = request.app.state
-    model = state.model  # Read once so a concurrent /reload can't switch models mid-batch.
+    # Read once so a concurrent /reload can't switch models mid-batch.
+    model, model_version = state.model, state.model_version
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded. POST /reload to retry loading it.")
     try:
@@ -255,7 +271,7 @@ def classify(body: ClassifyRequest, request: Request):
         raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}")
     if state.store is not None:
         try:
-            state.store.save_predictions(body.request_id, body.mode, body.instances, labels)
+            state.store.save_predictions(body.request_id, body.mode, body.instances, labels, model_version)
         except Exception:
             # The answer is still returned: a storage problem must not cost a scored request.
             logger.exception("Could not store predictions for request %s", body.request_id)
@@ -287,8 +303,9 @@ def reload_model(request: Request):
     except Exception as exc:
         logger.exception("Could not reload model %s", _model_uri(state))
         raise HTTPException(status_code=502, detail=f"Failed to load model {_model_uri(state)}: {exc}")
+    state.model_version = _model_version(state)
     state.model = model
-    return {"message": f"Model {_model_uri(state)} reloaded successfully."}
+    return {"message": f"Model {_model_uri(state)} reloaded successfully.", "model_version": state.model_version}
 
 
 if __name__ == "__main__":

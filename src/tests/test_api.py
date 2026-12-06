@@ -69,6 +69,14 @@ def mock_model():
     return model
 
 
+@pytest.fixture(autouse=True)
+def registry():
+    """Fake MLflow registry: the alias points to version 7 unless a test changes it."""
+    with patch("mlflow.MlflowClient") as client_cls:
+        client_cls.return_value.get_model_version_by_alias.return_value = Mock(version="7", run_id="run-7")
+        yield client_cls.return_value
+
+
 @pytest.fixture
 def load_model(mock_model):
     with patch("mlflow.pyfunc.load_model", return_value=mock_model) as mock:
@@ -325,6 +333,57 @@ def test_service_runs_without_a_usable_store(env, load_model, tmp_path):
         assert client.post("/classify", json={"instances": [flight()]}).status_code == 200
         response = client.post("/labels", json={"request_id": "r", "labels": ["on_time"]})
     assert response.status_code == 503  # Non-200 makes the leaderboard retry later.
+
+
+def test_predictions_store_the_model_version(client, db_path):
+    client.post("/classify", json={"request_id": "r", "instances": [flight(), flight()]})
+    assert query(db_path, "SELECT DISTINCT model_version FROM predictions") == [{"model_version": "7"}]
+
+
+def test_dummy_mode_stores_dummy_as_version(dummy_client, db_path):
+    dummy_client.post("/classify", json={"instances": [flight()]})
+    assert query(db_path, "SELECT model_version FROM predictions") == [{"model_version": "dummy"}]
+
+
+def test_unknown_version_does_not_stop_serving(env, load_model, registry, db_path):
+    registry.get_model_version_by_alias.side_effect = Exception("registry down")
+    with TestClient(app) as client:
+        assert client.get("/health").json()["model_loaded"] is True
+        assert client.post("/classify", json={"instances": [flight()]}).status_code == 200
+    assert query(db_path, "SELECT model_version FROM predictions") == [{"model_version": None}]
+
+
+def test_reload_picks_up_the_new_version(client, registry, db_path):
+    client.post("/classify", json={"request_id": "before", "instances": [flight()]})
+    registry.get_model_version_by_alias.return_value = Mock(version="8", run_id="run-8")
+    response = client.post("/reload")
+    assert response.json()["model_version"] == "8"
+    client.post("/classify", json={"request_id": "after", "instances": [flight()]})
+    assert query(db_path, "SELECT request_id, model_version FROM predictions ORDER BY id") == [
+        {"request_id": "before", "model_version": "7"}, {"request_id": "after", "model_version": "8"},
+    ]
+
+
+def test_store_adds_model_version_to_an_existing_database(tmp_path):
+    from serving.store import PredictionStore
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)  # schema as deployed before model_version existed
+    old.execute("CREATE TABLE predictions (id INTEGER PRIMARY KEY, request_id TEXT, mode TEXT,"
+                " position INTEGER NOT NULL, predicted_at TEXT NOT NULL, fl_date TEXT, carrier TEXT,"
+                " origin TEXT, dest TEXT, instance TEXT NOT NULL, prediction TEXT NOT NULL,"
+                " label TEXT, outcome TEXT, labeled_at TEXT)")
+    old.execute("INSERT INTO predictions (request_id, position, predicted_at, instance, prediction)"
+                " VALUES ('old', 0, '2026-12-01T00:00:00+00:00', '{}', 'on_time')")
+    old.commit()
+    old.close()
+
+    store = PredictionStore(str(path))
+    store.save_predictions("new", "live", [flight()], ["severe_delay"], "9")
+    PredictionStore(str(path))  # opening again must not try to add the column twice
+    assert query(path, "SELECT request_id, model_version FROM predictions ORDER BY id") == [
+        {"request_id": "old", "model_version": None}, {"request_id": "new", "model_version": "9"},
+    ]
 
 
 # --- /labels ------------------------------------------------------------------------
