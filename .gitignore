@@ -234,3 +234,6 @@ mlartifacts/
 download_data.ipynb
 src/infra/mlflow/mlflow/
 mlruns/
+
+# Generated monitoring reports (recreate with src/monitoring/monitor.py report)
+reports/
