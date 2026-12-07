@@ -1,48 +1,12 @@
-# Preprocessing decisions
+# Preprocessing
 
-The preprocessing step prepares the flight data for predicting arrival-delay
-severity.
+Raw CSV → Parquet → filter 2022-2023, drop duplicates, invalid delays/times.
 
-## What happens
+**27 model features:**
 
-1. The raw CSV is converted to Parquet if the Parquet file does not exist.
-2. Only the useful flight columns are loaded.
-3. Exact duplicate rows are removed.
-4. Rows without a valid `ARR_DELAY` are removed.
-5. Only flights from 2022 and 2023 are kept.
-6. Rows with `CRS_ELAPSED_TIME <= 0` are removed.
-7. Scheduled times are converted from `HHMM` to minutes after midnight.
-8. The delay-severity label is created:
-   - below 15 minutes: `on_time`
-   - 15 to below 60 minutes: `moderate_delay`
-   - 60 minutes or more: `severe_delay`
+- 10 base: MONTH, DAY_OF_MONTH, DAY_OF_WEEK, OP_UNIQUE_CARRIER, ORIGIN, DEST, CRS_DEP_TIME_MINUTES, CRS_ARR_TIME_MINUTES, CRS_ELAPSED_TIME, DISTANCE
+- 14 cyclic time: HOUR_SIN/COS, DOW_SIN/COS, MONTH_SIN/COS, DOY_SIN/COS, IS_WEEKEND, EVENING_BANK, JULY4_WINDOW, THANKSGIVING_WINDOW, CHRISTMAS_WINDOW
+- 3 lookup: ORIGIN_DEP_HOUR_VOL, DEST_ARR_HOUR_VOL, SCHED_PADDING_MIN
 
-## Feature decisions
-
-- `FL_DATE` is not included in the processed output. It is an identifier-like
-  field and should not be used by the model.
-- `DEP_TIME_BLK` is removed because it duplicates the information in the more
-  precise scheduled departure time.
-- `MONTH` and `DAY_OF_WEEK` are kept because the EDA found seasonal and weekly
-  differences in delays.
-- `DAY_OF_MONTH` is kept as a possible holiday or calendar effect.
-- `CRS_ELAPSED_TIME` and `DISTANCE` are both kept because they describe related
-  but different aspects of a flight.
-- Carrier, origin, and destination values are kept unchanged as categorical
-  features.
-
-`YEAR` (from `FL_DATE`) is written to the output only so training can split
-2022 (train) / 2023 (test); it is not a model feature.
-
-`ARR_DELAY` is used only to create the target and is not included as a model
-feature.
-
-## Output
-
-The processed file is:
-
-```text
-data/train_flights.parquet
-```
-
-It contains the selected model features, `YEAR` and `ARR_DELAY_SEVERITY`.
+Target: ARR_DELAY_SEVERITY (on_time <15, moderate_delay 15-60, severe_delay ≥60 min).
+Output: data/train_flights.parquet with features + YEAR + label.
