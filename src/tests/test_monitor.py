@@ -1,4 +1,5 @@
 """Unit tests for the live monitor, on small synthetic prediction stores."""
+import json
 import sqlite3
 
 import numpy as np
@@ -131,6 +132,21 @@ def test_prediction_mix_alarm_on_a_sudden_jump(db):
     assert found[found["alarm"] == "prediction mix"]["fl_date"].tolist() == ["2024-02-06"]
 
 
+def test_day_in_progress_does_not_raise_drift_alarms(db):
+    store = PredictionStore(str(db))
+    store_day(store, "2024-02-01", ["on_time"] * 50, ["on_time"] * 50, "r1")
+    # Newest day, no labels yet, only early-morning flights so far: looks like drift, isn't.
+    store_day(store, "2024-02-02", ["on_time"] * 50, None, "r2", dep=600)
+    def drift_dates():
+        found = monitor.alarms(monitor.daily_report(monitor.load_live(db), reference()))
+        return found[found["alarm"] == "input drift"]["fl_date"].tolist()
+
+    assert "2024-02-02" not in drift_dates()
+    # Once a newer date exists, 2 Feb counts as complete and is judged.
+    store_day(store, "2024-02-03", ["on_time"] * 50, None, "r3")
+    assert "2024-02-02" in drift_dates() and "2024-02-03" not in drift_dates()
+
+
 def test_prediction_mix_alarm_fires_once_per_run(db):
     store = PredictionStore(str(db))
     for day in range(1, 6):
@@ -187,6 +203,38 @@ def test_subgroup_report_flags_a_degraded_airline(db, monkeypatch):
     table = monitor.subgroup_report(monitor.load_live(db), "carrier", recent_days=5, min_flights=5)
     assert table.loc["DL", "degraded"] and not table.loc["AA", "degraded"]
     assert table.loc["DL", "change"] == pytest.approx(-1.0)
+
+
+def test_load_live_days_keeps_the_last_flight_dates(db):
+    store = PredictionStore(str(db))
+    for day in range(1, 10):
+        store_day(store, f"2024-02-0{day}", ["on_time"] * 2, ["on_time"] * 2, f"r{day}")
+    live = monitor.load_live(db, days=3)
+    assert sorted(live["fl_date"].unique()) == ["2024-02-07", "2024-02-08", "2024-02-09"]
+
+
+def test_report_writes_alarms_json_with_subjects(db, tmp_path):
+    store = PredictionStore(str(db))
+    for day in range(1, 4):
+        store_day(store, f"2024-02-0{day}", ["severe_delay"] * 10, ["on_time"] * 10, f"r{day}")
+    ref_path, out = tmp_path / "reference.json", tmp_path / "alarms.json"
+    ref = reference()
+    for col in ref["numeric"].values():
+        col["edges"], col["shares"], col["sample"] = list(col["edges"]), list(col["shares"]), list(col["sample"])
+    ref_path.write_text(json.dumps(ref))
+    monitor.main(["report", "--db", str(db), "--reference", str(ref_path), "--alarms-json", str(out)])
+    alarms = json.loads(out.read_text())
+    error = [a for a in alarms if a["alarm"] == "error"]
+    assert error and error[0]["subject"] == "2024-02-02"
+
+
+def test_report_on_an_empty_store_writes_no_alarms(db, tmp_path):
+    PredictionStore(str(db))
+    out = tmp_path / "alarms.json"
+    ref_path = tmp_path / "reference.json"
+    ref_path.write_text(json.dumps({"numeric": {}, "categorical": {}}))
+    monitor.main(["report", "--db", str(db), "--reference", str(ref_path), "--alarms-json", str(out)])
+    assert json.loads(out.read_text()) == []
 
 
 def test_version_report_separates_models(db):

@@ -127,27 +127,37 @@ def build_reference(parquet_path, year=2022, seed=42):
 
 # --- Live data --------------------------------------------------------------------------
 
-def load_live(db_path, since=None):
-    """Live predictions from the store (read-only), with the numeric inputs parsed from each request."""
+def load_live(db_path, since=None, days=None):
+    """Live predictions from the store (read-only), with the numeric inputs parsed from each request.
+
+    `since` keeps flight dates on or after a date; `days` keeps only the last N flight dates
+    (the scheduled run uses it to stay light on the production machine).
+    """
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(predictions)")}
         version = "model_version" if "model_version" in columns else "NULL AS model_version"
+        if days:
+            latest = conn.execute("SELECT MAX(fl_date) FROM predictions WHERE mode = 'live'").fetchone()[0]
+            if latest:
+                start = (pd.Timestamp(latest) - pd.Timedelta(days=days - 1)).strftime("%Y-%m-%d")
+                since = max(since or start, start)
+        # Only the three numeric inputs are read out of each stored request, by SQLite itself:
+        # parsing whole records in Python would need over 1 GB for a few hundred thousand flights.
         live = pd.read_sql_query(
             "SELECT fl_date, carrier, origin, dest, prediction, label, predicted_at, labeled_at, "
-            f"{version}, instance FROM predictions WHERE mode = 'live' AND fl_date IS NOT NULL",
-            conn,
+            f"{version}, json_extract(instance, '$.CRS_DEP_TIME') AS raw_dep_time, "
+            "json_extract(instance, '$.CRS_ELAPSED_TIME') AS raw_elapsed_time, "
+            "json_extract(instance, '$.DISTANCE') AS raw_distance "
+            "FROM predictions WHERE mode = 'live' AND fl_date IS NOT NULL"
+            + (" AND fl_date >= ?" if since else ""),
+            conn, params=(since,) if since else None,
         )
     finally:
         conn.close()
-    if since:
-        live = live[live["fl_date"] >= since]
-    records = [r if isinstance(r, dict) else {} for r in map(json.loads, live.pop("instance"))]
-    raw = pd.DataFrame.from_records(records, columns=["CRS_DEP_TIME", "CRS_ELAPSED_TIME", "DISTANCE"],
-                                    index=live.index)
-    live["CRS_DEP_TIME_MINUTES"] = hhmm_to_minutes(raw["CRS_DEP_TIME"])
-    live["CRS_ELAPSED_TIME"] = pd.to_numeric(raw["CRS_ELAPSED_TIME"], errors="coerce")
-    live["DISTANCE"] = pd.to_numeric(raw["DISTANCE"], errors="coerce")
+    live["CRS_DEP_TIME_MINUTES"] = hhmm_to_minutes(live.pop("raw_dep_time"))
+    live["CRS_ELAPSED_TIME"] = pd.to_numeric(live.pop("raw_elapsed_time"), errors="coerce")
+    live["DISTANCE"] = pd.to_numeric(live.pop("raw_distance"), errors="coerce")
     return live.reset_index(drop=True)
 
 
@@ -182,7 +192,12 @@ def daily_report(live, reference):
         row["predictions_done_at"] = day["predicted_at"].max()
         row["labels_done_at"] = labelled["labeled_at"].max() if len(labelled) else None
         rows.append(row)
-    return pd.DataFrame(rows).set_index("fl_date")
+    daily = pd.DataFrame(rows).set_index("fl_date")
+    # The newest date may still be in progress: the leaderboard sends a day's flights in
+    # batches (early flights first) and labels only once it has moved past that day. A day
+    # counts as complete once labels arrive or a newer date exists.
+    daily["complete"] = (daily["labelled_share"] > 0) | (daily.index != daily.index.max())
+    return daily
 
 
 def ks_report(live, reference):
@@ -214,6 +229,10 @@ def subgroup_report(live, column, recent_days=RECENT_DAYS, min_flights=MIN_GROUP
     """
     labelled = live[live["label"].notna()].assign(
         correct=lambda d: d["prediction"] == d["label"], on_time=lambda d: d["label"] == "on_time")
+    columns = ["flights_recent", "accuracy_recent", "gap_recent", "flights_before", "accuracy_before",
+               "gap_before", "change", "degraded", "weak"]
+    if labelled.empty:
+        return pd.DataFrame(columns=columns)
     dates = sorted(labelled["fl_date"].unique())
     cutoff = dates[-recent_days] if len(dates) > recent_days else dates[0]
 
@@ -248,8 +267,10 @@ def alarms(daily, subgroups=None):
         if streak > CONSECUTIVE_DAYS:
             streak = CONSECUTIVE_DAYS  # keep the alarm on without repeating it every day
 
+    # The alarms below compare whole days: a day still in progress would look like drift.
+    finished = daily[daily["complete"]]
     psi_cols = [c for c in daily.columns if c.startswith("psi_")]
-    for date, row in daily.iterrows():
+    for date, row in finished.iterrows():
         high = {c[4:]: round(row[c], 3) for c in psi_cols if row[c] > PSI_LIMIT}
         if high:
             found.append({"fl_date": date, "alarm": "input drift", "detail": f"PSI > {PSI_LIMIT}: {high}",
@@ -261,7 +282,7 @@ def alarms(daily, subgroups=None):
     # Prediction mix: compared only with earlier days of the same model version (a new
     # model is reported once as a "model change" instead), and fired once per run of
     # deviating days, re-armed after a normal day.
-    shares, versions = daily["predicted_delay_share"], daily["main_version"]
+    shares, versions = finished["predicted_delay_share"], finished["main_version"]
     running = False
     for i, (date, share) in enumerate(shares.items()):
         history = shares.iloc[:i][versions.iloc[:i] == versions.iloc[i]].tail(MIX_HISTORY_DAYS)
@@ -270,27 +291,32 @@ def alarms(daily, subgroups=None):
             found.append({"fl_date": date, "alarm": "prediction mix",
                           "detail": f"predicted delay share {share:.3f} vs median {history.median():.3f} "
                                     f"of previous days (model {versions.iloc[i]})",
-                          "could_fire_at": daily.loc[date, "predictions_done_at"]})
+                          "could_fire_at": finished.loc[date, "predictions_done_at"]})
         running = deviating
         if i > 0 and versions.iloc[i] != versions.iloc[i - 1]:
             found.append({"fl_date": date, "alarm": "model change",
                           "detail": f"model {versions.iloc[i - 1]} -> {versions.iloc[i]}: predicted delay share "
                                     f"{shares.iloc[i - 1]:.3f} -> {share:.3f}",
-                          "could_fire_at": daily.loc[date, "predictions_done_at"]})
+                          "could_fire_at": finished.loc[date, "predictions_done_at"]})
 
     for column, table in (subgroups or {}).items():
         for group, row in table[table["degraded"]].iterrows():
-            found.append({"fl_date": "recent window", "alarm": f"subgroup degraded ({column})",
+            found.append({"fl_date": "recent window", "alarm": f"subgroup degraded ({column})", "subject": group,
                           "detail": f"{group}: gap {row['gap_before']:+.3f} -> {row['gap_recent']:+.3f}",
                           "could_fire_at": None})
-        for group, row in table[table["weak"]].head(MAX_WEAK_ALARMS).iterrows():
-            found.append({"fl_date": "recent window", "alarm": f"subgroup weak ({column})",
+        # A group already reported as degraded is not reported as weak too.
+        for group, row in table[table["weak"] & ~table["degraded"]].head(MAX_WEAK_ALARMS).iterrows():
+            found.append({"fl_date": "recent window", "alarm": f"subgroup weak ({column})", "subject": group,
                           "detail": f"{group}: accuracy {row['accuracy_recent']:.3f}, "
                                     f"{-row['gap_recent']:.1%} below always-on_time "
                                     f"({int(row['flights_recent'])} flights)",
                           "could_fire_at": None})
 
-    return pd.DataFrame(found, columns=["fl_date", "alarm", "detail", "could_fire_at"])
+    # `subject` identifies an alarm across runs (a flight date, or the airline/airport),
+    # so the same alarm is not reported twice.
+    table = pd.DataFrame(found, columns=["fl_date", "alarm", "subject", "detail", "could_fire_at"])
+    table["subject"] = table["subject"].fillna(table["fl_date"])
+    return table
 
 
 # --- Command line -----------------------------------------------------------------------
@@ -307,7 +333,9 @@ def main(argv=None):
     rep.add_argument("--reference", required=True)
     rep.add_argument("--since", help="only flight dates on or after this (YYYY-MM-DD), e.g. to leave out "
                                      "days served by an earlier model")
+    rep.add_argument("--days", type=int, help="only the last N flight dates")
     rep.add_argument("--out", help="folder for CSV/JSON outputs (printed only if omitted)")
+    rep.add_argument("--alarms-json", help="write the alarms as JSON to this file (used by the scheduled run)")
     args = parser.parse_args(argv)
 
     if args.command == "build-reference":
@@ -317,7 +345,12 @@ def main(argv=None):
         return
 
     reference = json.loads(Path(args.reference).read_text())
-    live = load_live(args.db, args.since)
+    live = load_live(args.db, args.since, args.days)
+    if live.empty:
+        print("no live predictions in the selected period")
+        if args.alarms_json:
+            Path(args.alarms_json).write_text("[]")
+        return
     daily = daily_report(live, reference)
     subgroups = {"carrier": subgroup_report(live, "carrier"), "origin": subgroup_report(live, "origin")}
     found = alarms(daily, subgroups)
@@ -336,7 +369,9 @@ def main(argv=None):
     for column, table in subgroups.items():
         print(f"== Worst {column}s, last {RECENT_DAYS} labelled days (gap = accuracy - always-on_time)\n"
               + table.head(8).round(3).to_string() + "\n")
-    print("== Alarms\n" + (found.to_string(index=False) if len(found) else "none"))
+    print("== Alarms\n" + (found.drop(columns="subject").to_string(index=False) if len(found) else "none"))
+    if args.alarms_json:
+        Path(args.alarms_json).write_text(found.to_json(orient="records"))
 
     if args.out:
         out = Path(args.out)
