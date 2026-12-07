@@ -42,7 +42,7 @@ TIME_FEATURES = [
     "THANKSGIVING_WINDOW",
     "CHRISTMAS_WINDOW",
 ]
-USE_ROTATION_FEATURES = False
+
 LOOKUP_FEATURES = ["ORIGIN_DEP_HOUR_VOL", "DEST_ARR_HOUR_VOL", "SCHED_PADDING_MIN"]
 MODEL_FEATURES = [
     "MONTH",
@@ -55,7 +55,7 @@ MODEL_FEATURES = [
     "CRS_ARR_TIME_MINUTES",
     "CRS_ELAPSED_TIME",
     "DISTANCE",
-] + TIME_FEATURES + LOOKUP_FEATURES + (ROTATION_FEATURES if USE_ROTATION_FEATURES else [])
+] + TIME_FEATURES + LOOKUP_FEATURES
 
 OUTPUT_COLUMNS = MODEL_FEATURES + ["YEAR", LABEL]
 CSV_PATH = PROJECT_ROOT / "data" / "data.csv"
@@ -183,38 +183,6 @@ def add_time_features(flights):
     return df
 
 
-def add_rotation_features(flights):
-    df = flights.copy()
-    raw_tail = df["TAIL_NUM"] if "TAIL_NUM" in df else pd.Series(np.nan, index=df.index)
-    df = df.sort_values(["TAIL_NUM", "FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last") if "TAIL_NUM" in df else df.sort_values(["FL_DATE", "CRS_DEP_TIME_MINUTES"], kind="stable", na_position="last")
-    tail = raw_tail.reindex(df.index).astype("object")
-    tail = tail.where(tail.notna(), pd.Series([f"__row_{i}" for i in range(len(tail))], index=df.index))
-    date = df["FL_DATE"].astype("object").where(df["FL_DATE"].notna(), "__nodate")
-    df["_tail"], df["_date"] = tail, date
-
-    g = df.groupby(["_tail", "_date"], sort=False)
-    prev_arr = g["CRS_ARR_TIME_MINUTES"].shift(1)
-    prev_elapsed = g["CRS_ELAPSED_TIME"].shift(1)
-    prev_origin = g["ORIGIN"].shift(1)
-    prev_dest = g["DEST"].shift(1)
-    prev_distance = g["DISTANCE"].shift(1)
-
-    df["LEG_NUM_DAY"] = (g.cumcount() + 1).astype("int16")
-    df["LEGS_TODAY"] = g["CRS_DEP_TIME_MINUTES"].transform("size").astype("int16")
-    df["SCHED_TURNAROUND_MIN"] = (df["CRS_DEP_TIME_MINUTES"] - prev_arr).astype("float32")
-    df["CUM_ELAPSED_TIME"] = (g["CRS_ELAPSED_TIME"].cumsum() - df["CRS_ELAPSED_TIME"]).astype("float32")
-    df["CUM_DISTANCE"] = (g["DISTANCE"].cumsum() - df["DISTANCE"]).astype("float32")
-    df["PREV_LEG_ELAPSED_TIME"] = prev_elapsed.astype("float32")
-    df["PREV_LEG_ORIGIN"] = prev_origin.astype("category")
-    df["PREV_LEG_DEST"] = prev_dest.astype("category")
-    df["PREV_LEG_DISTANCE"] = prev_distance.astype("float32")
-    rep = (prev_dest.astype("object") != df["ORIGIN"].astype("object")).astype("float32")
-    rep[prev_dest.isna()] = float("nan")
-    df["REPOSITIONED"] = rep
-
-    return df.drop(columns=["_tail", "_date"]).sort_index()
-
-
 def build_training_data(flights, verbose=True, lookups=None):
     def report(message):
         if verbose:
@@ -253,9 +221,7 @@ def build_training_data(flights, verbose=True, lookups=None):
     else:
         for c in LOOKUP_FEATURES:
             flights[c] = np.nan
-    if USE_ROTATION_FEATURES:
-        flights = add_rotation_features(flights)
-    report(f"Built time{' + lookup' if lookups else ''}{' + rotation' if USE_ROTATION_FEATURES else ''} features on {len(flights):,} rows")
+    report(f"Built time{' + lookup' if lookups else ''} features on {len(flights):,} rows")
 
     flights[LABEL] = pd.cut(
         flights[TARGET],
