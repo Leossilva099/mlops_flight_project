@@ -138,9 +138,12 @@ def load_live(db_path, since=None, days=None):
         columns = {row[1] for row in conn.execute("PRAGMA table_info(predictions)")}
         version = "model_version" if "model_version" in columns else "NULL AS model_version"
         if days:
-            latest = conn.execute("SELECT MAX(fl_date) FROM predictions WHERE mode = 'live'").fetchone()[0]
-            if latest:
-                start = (pd.Timestamp(latest) - pd.Timedelta(days=days - 1)).strftime("%Y-%m-%d")
+            flight_dates = conn.execute(
+                "SELECT DISTINCT fl_date FROM predictions WHERE mode = 'live' AND fl_date IS NOT NULL "
+                "ORDER BY fl_date DESC LIMIT ?", (days,)
+            ).fetchall()
+            if flight_dates:
+                start = flight_dates[-1][0]
                 since = max(since or start, start)
         # Only the three numeric inputs are read out of each stored request, by SQLite itself:
         # parsing whole records in Python would need over 1 GB for a few hundred thousand flights.
