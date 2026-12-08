@@ -27,6 +27,7 @@ jobs:
       # The monitor runs inside the production container: it has Python and the
       # libraries, and the same user and access to the database as the API.
       - name: Run the monitor on the last 14 flight dates
+        shell: bash
         run: |
           docker cp src/monitoring/monitor.py serving-prod:/tmp/monitor.py
           docker cp src/monitoring/reference.json serving-prod:/tmp/reference.json
