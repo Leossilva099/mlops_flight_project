@@ -1,0 +1,53 @@
+name: 5 - Monitoring
+run-name: "${{ github.workflow }}"
+
+# Runs the live monitor against the production prediction store on VM2 and opens a
+# GitHub issue (label "monitoring") for every new alarm.
+on:
+  schedule:
+    - cron: "17 * * * *"   # every hour (GitHub runs schedules from the default branch only)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Never two monitoring runs at the same time.
+concurrency:
+  group: monitoring
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    # Production and its database live on VM2
+    runs-on: [self-hosted, vm2]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The monitor runs inside the production container: it has Python and the
+      # libraries, and the same user and access to the database as the API.
+      - name: Run the monitor on the last 14 flight dates
+        shell: bash
+        run: |
+          docker cp src/monitoring/monitor.py serving-prod:/tmp/monitor.py
+          docker cp src/monitoring/reference.json serving-prod:/tmp/reference.json
+          docker exec serving-prod python /tmp/monitor.py report \
+            --db /data/serving.db --reference /tmp/reference.json \
+            --days 14 --alarms-json /tmp/alarms.json | tee monitor-report.txt
+          docker cp serving-prod:/tmp/alarms.json alarms.json
+
+      # The report is shown on the run's page in GitHub Actions.
+      - name: Publish the report on the run page
+        if: always()
+        run: |
+          {
+            echo '## Live monitoring report'
+            echo '```'
+            cat monitor-report.txt 2>/dev/null || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open GitHub issues for new alarms
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 src/monitoring/notify.py alarms.json
