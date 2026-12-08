@@ -410,7 +410,7 @@ def prometheus_metrics(live, daily, versions, subgroups, found, now=None):
         m.add("alarms_by_type", count, "Alarms raised by the latest run, per type", alarm=alarm)
     for _, row in found.iterrows():
         m.add("alarm", 1, "One series per alarm raised by the latest run",
-              alarm=row["alarm"], subject=row["subject"], detail=row["detail"])
+              alarm=row["alarm"], subject=row["subject"])
     return m.text()
 
 
