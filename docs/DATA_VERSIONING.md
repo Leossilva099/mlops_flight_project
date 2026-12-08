@@ -98,32 +98,28 @@ uv run --group data dvc push
 sudo mkdir -p /srv/dvc-store /srv/dvc-cache
 ```
 
-Both folders must be writable by the GitHub runner user; `/srv/dvc-store` also by whoever
-runs `dvc push` (with different Unix users, use a shared group and `chmod g+s`).
-As the runner user:
+The GitHub runner user must be able to write `/srv/dvc-cache` and read `/srv/dvc-store`;
+whoever runs `dvc push` must be able to write `/srv/dvc-store`. `Permission denied` on
+`/srv/dvc-cache/files` means the folder still belongs to `root`:
 
 ```bash
-uvx --from dvc dvc config --global cache.dir /srv/dvc-cache
+sudo chown -R <runner user>:<runner user> /srv/dvc-cache
 ```
+
+With different Unix users sharing a folder, use a shared group, `chmod g+rwX` and `chmod g+s`.
+
+To test by hand on VM1 (installs only DVC):
 
 ```bash
-uvx --from dvc dvc config --global cache.type "reflink,hardlink,copy"
+uv run --only-group data dvc pull -r vm1-local
 ```
 
-## CD integration (pending: enable after the first push works on VM1)
+## CD integration
 
-In `.github/workflows/2_continuous_delivery.yml`, job `train-model`, before training:
-
-```yaml
-- name: Pull the data pinned by this commit
-  run: |
-    uv run --group data dvc pull -r vm1-local
-    status="$(uv run --group data dvc status --json)"
-    test "$status" = "{}" || { echo "$status"; exit 1; }
-```
-
-and replace the volume `-v ${{ vars.TRAIN_DATA_DIR }}:/app/data` with
-`-v ${{ github.workspace }}/data:/app/data:ro`.
+Job `train-model` in `.github/workflows/2_continuous_delivery.yml` pulls the data pinned by the
+commit (cache in `/srv/dvc-cache`), fails if `dvc status` is not clean, and mounts `data/`
+read-only into the training container, so training cannot silently rebuild it.
+The repository variable `TRAIN_DATA_DIR` is no longer used.
 
 ## Why it is built this way
 
