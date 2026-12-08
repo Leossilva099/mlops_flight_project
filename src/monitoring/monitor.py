@@ -199,7 +199,7 @@ def daily_report(live, reference):
     # The newest date may still be in progress: the leaderboard sends a day's flights in
     # batches (early flights first) and labels only once it has moved past that day. A day
     # counts as complete once labels arrive or a newer date exists.
-    daily["complete"] = (daily["labelled_share"] > 0) | (daily.index != daily.index.max())
+    daily["complete"] = (daily["labelled_share"] >= LABELLED_COMPLETE) | (daily.index != daily.index.max())
     return daily
 
 
