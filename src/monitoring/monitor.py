@@ -450,6 +450,8 @@ def main(argv=None):
             empty = PrometheusMetrics()
             empty.add("run_timestamp_seconds", pd.Timestamp.now(tz="UTC").timestamp(), "When the monitor last ran")
             empty.add("live_flights", 0, "Live flights in the monitored window")
+            empty.add("labelled_flights", 0, "Live flights with a label in the window")
+            empty.add("alarms_active", 0, "Alarms raised by the latest run")
             Path(args.metrics_out).write_text(empty.text())
         return
     daily = daily_report(live, reference)
