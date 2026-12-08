@@ -1,0 +1,8 @@
+outs:
+- md5: 0b2d94c911373acaa0cebef057801e80
+  size: 2833244854
+  hash: md5
+  path: data.csv
+  desc: >-
+    data/features.csv built from combined.csv (md5 3ddb0999b4a1a4475046cb0036dfdcc8)
+    by src/build_features.py, branch bosscat, commit e212fd2.
