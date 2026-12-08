@@ -237,3 +237,6 @@ mlruns/
 
 # Generated monitoring reports (recreate with src/monitoring/monitor.py report)
 reports/
+
+# Grafana Cloud token for the monitoring stack (see src/infra/monitoring/README.md)
+src/infra/monitoring/secrets/

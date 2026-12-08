@@ -1,0 +1,30 @@
+# Monitoring stack for VM2: workflow 5 pushes the monitor's results to the Pushgateway,
+# Prometheus keeps the history and forwards it to Grafana Cloud, where the dashboard lives.
+# Both ports are bound to 127.0.0.1: only VM2 itself can reach them.
+services:
+  pushgateway:
+    image: prom/pushgateway:v1.10.0
+    container_name: pushgateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9091:9091"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Grafana Cloud token, never committed (see README.md)
+      - ./secrets:/etc/prometheus/secrets:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - pushgateway
+
+volumes:
+  prometheus-data:
