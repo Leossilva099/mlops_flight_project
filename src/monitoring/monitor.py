@@ -258,9 +258,11 @@ def alarms(daily, subgroups=None):
     """Alarms with the date they concern and the moment they could have fired in real time."""
     found = []
 
-    complete = daily[daily["labelled_share"] >= LABELLED_COMPLETE]
     streak = 0
-    for date, row in complete.iterrows():
+    for date, row in daily.iterrows():
+        if row["labelled_share"] < LABELLED_COMPLETE:
+            streak = 0
+            continue
         streak = streak + 1 if row["gap"] < -BASELINE_GAP_LIMIT else 0
         if streak == CONSECUTIVE_DAYS:  # fires once, on the second bad day in a row
             found.append({"fl_date": date, "alarm": "error",
