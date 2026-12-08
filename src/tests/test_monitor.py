@@ -237,6 +237,64 @@ def test_report_on_an_empty_store_writes_no_alarms(db, tmp_path):
     assert json.loads(out.read_text()) == []
 
 
+def parse_prometheus(text):
+    """Minimal check of the text format: one HELP/TYPE per family, samples grouped under it."""
+    families, current, samples = [], None, {}
+    for line in text.strip().splitlines():
+        if line.startswith("# HELP "):
+            current = line.split()[2]
+            assert current not in families, f"{current} declared twice"
+            families.append(current)
+        elif line.startswith("# TYPE "):
+            assert line.split()[2] == current and line.split()[3] == "gauge"
+        else:
+            name, value = line.rsplit(" ", 1)
+            assert name.split("{")[0] == current, f"{name} outside its family"
+            samples[name] = float(value)
+    return samples
+
+
+def test_prometheus_metrics_format_and_content(db, tmp_path):
+    store = PredictionStore(str(db))
+    for day in range(1, 4):
+        store_day(store, f"2024-02-0{day}", ["severe_delay"] * 10, ["on_time"] * 10, f"r{day}", carrier="G4")
+    live = monitor.load_live(db)
+    daily = monitor.daily_report(live, reference())
+    subgroups = {"carrier": monitor.subgroup_report(live, "carrier", recent_days=2, min_flights=5)}
+    found = monitor.alarms(daily, subgroups)
+    samples = parse_prometheus(monitor.prometheus_metrics(live, daily, monitor.version_report(live),
+                                                          subgroups, found, now=1_700_000_000))
+    assert samples["flight_monitor_run_timestamp_seconds"] == 1_700_000_000
+    assert samples['flight_monitor_day_accuracy{fl_date="2024-02-02"}'] == 0.0
+    assert samples['flight_monitor_day_always_on_time{fl_date="2024-02-02"}'] == 1.0
+    assert samples["flight_monitor_latest_gap"] == -1.0
+    assert samples['flight_monitor_version_accuracy{version="7"}'] == 0.0
+    assert samples['flight_monitor_subgroup_gap{column="carrier",group="G4"}'] == -1.0
+    assert samples['flight_monitor_alarms_by_type{alarm="error"}'] == 1
+    assert samples["flight_monitor_alarms_active"] == len(found)
+
+
+def test_prometheus_label_values_are_escaped():
+    metrics = monitor.PrometheusMetrics()
+    metrics.add("x", 1, "help", detail='say "hi"\\now\nnext')
+    assert 'detail="say \\"hi\\"\\\\now\\nnext"' in metrics.text()
+    metrics.add("y", float("nan"), "skipped")
+    assert "flight_monitor_y" not in metrics.text()
+
+
+def test_report_writes_metrics_file(db, tmp_path):
+    store = PredictionStore(str(db))
+    store_day(store, "2024-02-01", ["on_time"] * 10, ["on_time"] * 10, "r1")
+    ref_path, out = tmp_path / "reference.json", tmp_path / "metrics.prom"
+    ref = reference()
+    for col in ref["numeric"].values():
+        col["edges"], col["shares"], col["sample"] = list(col["edges"]), list(col["shares"]), list(col["sample"])
+    ref_path.write_text(json.dumps(ref))
+    monitor.main(["report", "--db", str(db), "--reference", str(ref_path), "--metrics-out", str(out)])
+    samples = parse_prometheus(out.read_text())
+    assert samples['flight_monitor_day_accuracy{fl_date="2024-02-01"}'] == 1.0
+
+
 def test_version_report_separates_models(db):
     store = PredictionStore(str(db))
     store_day(store, "2024-02-01", ["severe_delay"] * 10, ["on_time"] * 10, "old", version=None)

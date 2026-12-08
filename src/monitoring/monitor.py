@@ -324,6 +324,96 @@ def alarms(daily, subgroups=None):
     return table
 
 
+# --- Prometheus metrics ------------------------------------------------------------------
+
+class PrometheusMetrics:
+    """Gauges in the Prometheus text format, grouped per metric as the format requires."""
+
+    def __init__(self, prefix="flight_monitor_"):
+        self.prefix, self.families = prefix, {}
+
+    def add(self, name, value, help_text, **labels):
+        if value is None or pd.isna(value):
+            return
+        name = self.prefix + name
+        family = self.families.setdefault(name, (help_text, []))
+        escaped = {k: str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                   for k, v in labels.items()}
+        label_text = "{" + ",".join(f'{k}="{v}"' for k, v in escaped.items()) + "}" if labels else ""
+        family[1].append(f"{name}{label_text} {float(value)!r}")
+
+    def text(self):
+        lines = []
+        for name, (help_text, samples) in self.families.items():
+            lines += [f"# HELP {name} {help_text}", f"# TYPE {name} gauge", *samples]
+        return "\n".join(lines) + "\n"
+
+
+def prometheus_metrics(live, daily, versions, subgroups, found, now=None):
+    """The monitoring results as Prometheus gauges, pushed to the Pushgateway after each run.
+
+    Per flight date (label fl_date), the latest finished day as plain series (easy to plot
+    over time), per model version, the weakest groups, and the alarms currently raised.
+    """
+    m = PrometheusMetrics()
+    m.add("run_timestamp_seconds", now if now is not None else pd.Timestamp.now(tz="UTC").timestamp(),
+          "When the monitor last ran (Unix time)")
+    m.add("live_flights", len(live), "Live flights in the monitored window")
+    m.add("labelled_flights", int(live["label"].notna().sum()), "Live flights with a label in the window")
+
+    for date, row in daily.iterrows():
+        m.add("day_flights", row["flights"], "Live flights per flight date", fl_date=date)
+        m.add("day_accuracy", row["accuracy"], "Accuracy per flight date", fl_date=date)
+        m.add("day_always_on_time", row["always_on_time"], "Accuracy of always predicting on_time", fl_date=date)
+        m.add("day_gap", row["gap"], "Accuracy minus always-on_time accuracy", fl_date=date)
+        m.add("day_true_delay_share", row["true_delay_share"], "Share of flights really delayed", fl_date=date)
+        if row["complete"]:
+            m.add("day_predicted_delay_share", row["predicted_delay_share"],
+                  "Share of flights the model predicts as delayed", fl_date=date)
+            for col in [c for c in daily.columns if c.startswith("psi_")]:
+                m.add("day_psi", row[col], "PSI of an input against the training reference",
+                      fl_date=date, input=col[4:])
+
+    labelled = daily[daily["labelled_share"] >= LABELLED_COMPLETE]
+    if len(labelled):
+        last = labelled.iloc[-1]
+        m.add("latest_accuracy", last["accuracy"], "Accuracy on the latest fully labelled flight date")
+        m.add("latest_always_on_time", last["always_on_time"], "Always-on_time accuracy on that date")
+        m.add("latest_gap", last["gap"], "Accuracy minus always-on_time on that date")
+        m.add("latest_true_delay_share", last["true_delay_share"], "Share really delayed on that date")
+        m.add("latest_labelled_date_info", 1, "The latest fully labelled flight date", fl_date=labelled.index[-1])
+    finished = daily[daily["complete"]]
+    if len(finished):
+        last = finished.iloc[-1]
+        m.add("latest_predicted_delay_share", last["predicted_delay_share"],
+              "Share predicted delayed on the latest finished flight date")
+        for col in [c for c in daily.columns if c.startswith("psi_")]:
+            m.add("latest_psi", last[col], "PSI of an input on the latest finished flight date", input=col[4:])
+        m.add("latest_unseen_airport_share", last["unseen_airport_share"],
+              "Flights from/to airports unseen in training, latest finished date")
+
+    for version, row in versions.iterrows():
+        m.add("version_accuracy", row["accuracy"], "Accuracy per model version", version=version)
+        m.add("version_always_on_time", row["always_on_time"], "Always-on_time accuracy per version", version=version)
+        m.add("version_flights", row["flights"], "Labelled flights per model version", version=version)
+
+    for column, table in subgroups.items():
+        for group, row in table.head(10).iterrows():  # the 10 weakest groups per column
+            m.add("subgroup_gap", row["gap_recent"], "Accuracy minus always-on_time, recent window",
+                  column=column, group=group)
+            m.add("subgroup_accuracy", row["accuracy_recent"], "Accuracy, recent window", column=column, group=group)
+            m.add("subgroup_flights", row["flights_recent"], "Labelled flights, recent window",
+                  column=column, group=group)
+
+    m.add("alarms_active", len(found), "Alarms raised by the latest run")
+    for alarm, count in found["alarm"].value_counts().items():
+        m.add("alarms_by_type", count, "Alarms raised by the latest run, per type", alarm=alarm)
+    for _, row in found.iterrows():
+        m.add("alarm", 1, "One series per alarm raised by the latest run",
+              alarm=row["alarm"], subject=row["subject"])
+    return m.text()
+
+
 # --- Command line -----------------------------------------------------------------------
 
 def main(argv=None):
@@ -341,6 +431,7 @@ def main(argv=None):
     rep.add_argument("--days", type=int, help="only the last N flight dates")
     rep.add_argument("--out", help="folder for CSV/JSON outputs (printed only if omitted)")
     rep.add_argument("--alarms-json", help="write the alarms as JSON to this file (used by the scheduled run)")
+    rep.add_argument("--metrics-out", help="write the results as Prometheus metrics to this file (for the Pushgateway)")
     args = parser.parse_args(argv)
 
     if args.command == "build-reference":
@@ -355,6 +446,13 @@ def main(argv=None):
         print("no live predictions in the selected period")
         if args.alarms_json:
             Path(args.alarms_json).write_text("[]")
+        if args.metrics_out:
+            empty = PrometheusMetrics()
+            empty.add("run_timestamp_seconds", pd.Timestamp.now(tz="UTC").timestamp(), "When the monitor last ran")
+            empty.add("live_flights", 0, "Live flights in the monitored window")
+            empty.add("labelled_flights", 0, "Live flights with a label in the window")
+            empty.add("alarms_active", 0, "Alarms raised by the latest run")
+            Path(args.metrics_out).write_text(empty.text())
         return
     daily = daily_report(live, reference)
     subgroups = {"carrier": subgroup_report(live, "carrier"), "origin": subgroup_report(live, "origin")}
@@ -377,6 +475,8 @@ def main(argv=None):
     print("== Alarms\n" + (found.drop(columns="subject").to_string(index=False) if len(found) else "none"))
     if args.alarms_json:
         Path(args.alarms_json).write_text(found.to_json(orient="records"))
+    if args.metrics_out:
+        Path(args.metrics_out).write_text(prometheus_metrics(live, daily, versions, subgroups, found))
 
     if args.out:
         out = Path(args.out)

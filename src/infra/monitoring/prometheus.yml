@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 60s
+  external_labels:
+    source: vm2
+
+scrape_configs:
+  # The monitor's results, pushed by workflow 5 after each run.
+  - job_name: pushgateway
+    honor_labels: true  # keep the job label set by the push
+    static_configs:
+      - targets: ["pushgateway:9091"]
+
+remote_write:
+  # Grafana Cloud (hosted Prometheus). The URL and user id are not secret; the token is
+  # read from a file that is git-ignored and only exists on the machine running the stack.
+  - url: https://prometheus-prod-24-prod-eu-west-2.grafana.net/api/prom/push
+    basic_auth:
+      username: "1540825"
+      password_file: /etc/prometheus/secrets/grafana-cloud-token
+    # Forward only the monitoring results, not Prometheus' own bookkeeping series.
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: "flight_monitor_.*"
+        action: keep
