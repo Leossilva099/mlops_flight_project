@@ -38,6 +38,16 @@ jobs:
       # Installs uv; uv downloads Python 3.13 itself
       - uses: astral-sh/setup-uv@v6
 
+      # Fails if this commit's data was not pushed, or code changed without `dvc repro`
+      - name: Pull the data pinned by this commit
+        run: |
+          # Cache outside the workspace, which checkout wipes on every run
+          uv run --only-group data dvc config --local cache.dir /srv/dvc-cache
+          uv run --only-group data dvc config --local cache.type "hardlink,copy"
+          uv run --only-group data dvc pull -r vm1-local
+          status="$(uv run --only-group data dvc status --json)"
+          test "$status" = "{}" || { echo "$status"; exit 1; }
+
       - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -65,7 +75,7 @@ jobs:
           SAMPLE_FRAC: "0.3"
         run: |
           docker run --rm \
-            -v ${{ vars.TRAIN_DATA_DIR }}:/app/data \
+            -v ${{ github.workspace }}/data:/app/data:ro \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \

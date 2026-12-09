@@ -219,16 +219,16 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-data/
+# Data is versioned by DVC (docs/DATA_VERSIONING.md): only the pointers go to git
+/data/*.*
+!/data/*.dvc
+!/data/.gitignore
 .Ds_Store
 
 #MLflow
 mlruns/
 mlartifacts/
 /src/training/mlruns/
-
-# DVC files
-.dvc/
 
 # a file i used to download data
 download_data.ipynb

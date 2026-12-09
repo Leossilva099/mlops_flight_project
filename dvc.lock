@@ -1,0 +1,47 @@
+schema: '2.0'
+stages:
+  preprocess:
+    cmd: uv run python src/preprocessing/data_preprocessing.py
+    deps:
+    - path: data/data.csv
+      hash: md5
+      md5: 0b2d94c911373acaa0cebef057801e80
+      size: 2833244854
+    - path: src/eda/data_utils.py
+      hash: md5
+      md5: 89e13f473b8cb4c9cf51072d3962db83
+      size: 3338
+    - path: src/preprocessing/data_preprocessing.py
+      hash: md5
+      md5: a59c1c291f535504f1567405d386dd01
+      size: 12175
+    outs:
+    - path: data/data.parquet
+      hash: md5
+      md5: 14208802ac3c3c638c8b93a04f387981
+      size: 103944605
+    - path: data/lookups.json
+      hash: md5
+      md5: f75d28175b088be0e44d556206ab971a
+      size: 3770061
+    - path: data/train_flights.parquet
+      hash: md5
+      md5: 14e4d6906446b40aa28d54848fbd5c8c
+      size: 166026414
+  reference:
+    cmd: uv run python src/monitoring/monitor.py build-reference --parquet 
+      data/train_flights.parquet --out src/monitoring/reference.json
+    deps:
+    - path: data/train_flights.parquet
+      hash: md5
+      md5: 14e4d6906446b40aa28d54848fbd5c8c
+      size: 166026414
+    - path: src/monitoring/monitor.py
+      hash: md5
+      md5: d2f68d87052246663a0b85949fe77bbe
+      size: 27468
+    outs:
+    - path: src/monitoring/reference.json
+      hash: md5
+      md5: 26694522e0e51f841ba79ee6a7e7d952
+      size: 119794
