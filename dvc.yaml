@@ -6,6 +6,8 @@ stages:
     deps:
       - data/data.csv
       - src/preprocessing/data_preprocessing.py
+      - src/preprocessing/rotation.py
+      - src/preprocessing/recency.py
       - src/eda/data_utils.py
     outs:
       # data.parquet must be an output: process_data() reuses it if present,
