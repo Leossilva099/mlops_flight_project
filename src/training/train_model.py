@@ -1,4 +1,5 @@
 """CI-friendly training script for GitHub Actions."""
+import hashlib
 import json
 import os
 import platform
@@ -67,6 +68,12 @@ RANDOM_STATE = 42
 def label_codes(labels):
     """Map label strings to class ids 0/1/2 following CLASS_NAMES."""
     return pd.Categorical(labels, categories=CLASS_NAMES).codes.astype("int64")
+
+
+def file_md5(path):
+    """MD5 of a data file: the same hash DVC records in dvc.lock (docs/DATA_VERSIONING.md)."""
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "md5").hexdigest()
 
 
 def resolve_tracking_uri():
@@ -407,6 +414,9 @@ def train_model():
         "sklearn_version": sklearn.__version__,
         "mlflow_version": mlflow.__version__,
         "pandas_version": pd.__version__,
+        # Hashes of the files actually read: match them against dvc.lock to find the data version.
+        "data_md5": file_md5(FEATURES_PARQUET_PATH),
+        "lookups_md5": file_md5(lookups_path) if lookups_path.exists() else "missing",
     }
 
     client = MlflowClient()

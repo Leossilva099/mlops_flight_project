@@ -1,0 +1,7 @@
+[core]
+    analytics = false
+    remote = vm1
+['remote "vm1"']
+    url = ssh://vm1/srv/dvc-store
+['remote "vm1-local"']
+    url = /srv/dvc-store

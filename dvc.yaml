@@ -1,0 +1,26 @@
+# Data pipeline (see docs/DATA_VERSIONING.md). Training is not a stage: CD + MLflow run it.
+# `uv run` pins the library versions to uv.lock, so the same input gives the same bytes.
+stages:
+  preprocess:
+    cmd: uv run python src/preprocessing/data_preprocessing.py
+    deps:
+      - data/data.csv
+      - src/preprocessing/data_preprocessing.py
+      - src/eda/data_utils.py
+    outs:
+      # data.parquet must be an output: process_data() reuses it if present,
+      # and DVC deletes outputs before rerunning a stage.
+      - data/data.parquet
+      - data/train_flights.parquet
+      - data/lookups.json
+  reference:
+    cmd: >-
+      uv run python src/monitoring/monitor.py build-reference
+      --parquet data/train_flights.parquet --out src/monitoring/reference.json
+    deps:
+      - data/train_flights.parquet
+      - src/monitoring/monitor.py
+    outs:
+      # Stays in git (workflow 5 copies it from the checkout); DVC only records its hash.
+      - src/monitoring/reference.json:
+          cache: false
