@@ -24,6 +24,11 @@ env/
 mlruns/
 mlflow.db/
 
+# Data artifacts: mounted into the containers at runtime, never baked in (~3 GB)
+data/
+*.csv
+*.parquet
+
 # Tests
 tests/
 .pytest_cache/

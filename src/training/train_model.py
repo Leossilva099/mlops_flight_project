@@ -1,4 +1,3 @@
-"""CI-friendly training script for GitHub Actions."""
 import hashlib
 import json
 import os
@@ -23,12 +22,12 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import label_binarize
 import matplotlib
-matplotlib.use('Agg')  # Use non-interactive backend for CI
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import lightgbm as lgb
 import mlflow.pyfunc
 
-from flight_model import CATEGORICAL_COLS, CLASS_NAMES, MODEL_FEATURES, TE_FEATURES, FlightDelayModel
+from flight_model import CATEGORICAL_COLS, CLASS_NAMES, LOOKBACK_DAYS, MODEL_FEATURES, TE_FEATURES, FlightDelayModel
 
 
 COMMIT_SHA = os.getenv('COMMIT_SHA')
@@ -44,29 +43,23 @@ if not EXP_NAME:
     raise EnvironmentError("Missing required env var: MLFLOW_EXPERIMENT_NAME")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-# Output of src/preprocessing/data_preprocessing.py (mounted at /app/data in the training container).
 FEATURES_PARQUET_PATH = os.getenv("FEATURES_PARQUET_PATH", str(PROJECT_ROOT / "data" / "train_flights.parquet"))
 SAMPLE_FRAC = float(os.getenv("SAMPLE_FRAC", "0.10"))
 
-TARGET = "ARR_DELAY_SEVERITY"  # on_time < 15 min, moderate_delay 15-59, severe_delay >= 60 (built by preprocessing)
+TARGET = "ARR_DELAY_SEVERITY"
 
-# Balancing of the TRAINING set only (2022); the 2023 test set is never touched.
-#   BALANCE_STRATEGY: "undersample" (default) | "none"
-#   UNDERSAMPLE_RATIO: max rows per class = ratio * minority-class count (1.0 = fully balanced)
 BALANCE_STRATEGY = os.getenv("BALANCE_STRATEGY", "none").lower()
 if BALANCE_STRATEGY not in ("undersample", "none"):
     raise EnvironmentError(f"BALANCE_STRATEGY must be 'undersample' or 'none', got {BALANCE_STRATEGY!r}")
 UNDERSAMPLE_RATIO = float(os.getenv("UNDERSAMPLE_RATIO", "1"))
-# Balanced data makes class_weight redundant; keep it only when not resampling (env CLASS_WEIGHT overrides).
 _cw = os.getenv("CLASS_WEIGHT", "none" if BALANCE_STRATEGY == "undersample" else "balanced").lower()
 CLASS_WEIGHT = None if _cw == "none" else _cw
-# Soft class weights: w = (N / (K * n_c)) ** alpha. 0 = off, 1 = fully balanced, 0.5 = mild.
 WEIGHT_POWER = float(os.getenv("WEIGHT_POWER", "0"))
+DROP_FEATURES = [c.strip() for c in os.getenv("DROP_FEATURES", "").split(",") if c.strip()]
 RANDOM_STATE = 42
 
 
 def label_codes(labels):
-    """Map label strings to class ids 0/1/2 following CLASS_NAMES."""
     return pd.Categorical(labels, categories=CLASS_NAMES).codes.astype("int64")
 
 
@@ -77,11 +70,8 @@ def file_md5(path):
 
 
 def resolve_tracking_uri():
-    """MLFLOW_TRACKING_URI (the VM, from .env) or, if unset, the repo-root ./mlruns."""
     return os.getenv("MLFLOW_TRACKING_URI") or (Path(__file__).resolve().parents[2] / "mlruns").as_uri()
 
-# Hyperparameter sweep: 3 combinations of n_estimators, num_leaves, learning_rate.
-#Experiments setup to run in CI
 HYPERPARAMS = [
     {"n_estimators": 100, "num_leaves": 31, "learning_rate": 0.1},
     {"n_estimators": 300, "num_leaves": 31, "learning_rate": 0.05},
@@ -90,16 +80,13 @@ HYPERPARAMS = [
 
 
 def load_flight_data():
-    """Load the preprocessed parquet (built from data.csv if missing), sampling SAMPLE_FRAC per year."""
     path = Path(FEATURES_PARQUET_PATH)
     required = [c for c in MODEL_FEATURES if c not in TE_FEATURES] + ["YEAR", TARGET]
-    # Rebuild when the parquet is missing or predates a feature-list change (e.g. rotation features).
     if not path.exists() or not set(required).issubset(pq.ParquetFile(path).schema.names):
         sys.path.insert(0, str(PROJECT_ROOT / "src" / "preprocessing"))
-        from data_preprocessing import process_data  # needs pyarrow + eda.data_utils
+        from data_preprocessing import process_data
         process_data(output_path=path)
     if SAMPLE_FRAC < 1.0:
-        # Sample per parquet batch so the full 13M-row frame is never materialised at once.
         reader = pq.ParquetFile(path)
         parts = []
         for batch in reader.iter_batches(batch_size=150_000, columns=required):
@@ -113,8 +100,7 @@ def load_flight_data():
     return df.reset_index(drop=True)
 
 
-def _te_tables(df_src, keys_src, m=20):
-    """Smoothed P(moderate)/P(severe) per key (m-estimate)."""
+def te_tables(df_src, keys_src, m=20):
     y_mod = df_src[TARGET].to_numpy() == "moderate_delay"
     y_sev = df_src[TARGET].to_numpy() == "severe_delay"
     g_mod = float(y_mod.mean()) if len(y_mod) else 0.0
@@ -127,7 +113,6 @@ def _te_tables(df_src, keys_src, m=20):
 
 
 def add_te_oof(df, m=20):
-    """Out-of-fold target encoding: month-wise OOF for 2022, frozen 2022 map for 2023."""
     route = (df["ORIGIN"].astype(str) + "|" + df["DEST"].astype(str)).to_numpy()
     hours = df["CRS_DEP_TIME_MINUTES"].to_numpy() // 60
     origin = df["ORIGIN"].astype(str).to_numpy()
@@ -140,8 +125,8 @@ def add_te_oof(df, m=20):
     for mon in np.unique(months[is22]):
         dst = is22 & (months == mon)
         src = is22 & ~dst
-        rmap, rp = _te_tables(df.loc[src], route[src], m)
-        omap, op = _te_tables(df.loc[src], oh[src], m)
+        rmap, rp = te_tables(df.loc[src], route[src], m)
+        omap, op = te_tables(df.loc[src], oh[src], m)
         idx = np.flatnonzero(dst)
         mask = pd.Series(dst, index=df.index)
         df.loc[mask, "TE_ROUTE_MOD"] = [rmap.get(k, rp)[0] for k in route[idx]]
@@ -149,8 +134,8 @@ def add_te_oof(df, m=20):
         df.loc[mask, "TE_ORIGIN_HOUR_MOD"] = [omap.get(k, op)[0] for k in oh[idx]]
         df.loc[mask, "TE_ORIGIN_HOUR_SEV"] = [omap.get(k, op)[1] for k in oh[idx]]
 
-    rmap, rp = _te_tables(df.loc[is22], route[is22], m)
-    omap, op = _te_tables(df.loc[is22], oh[is22], m)
+    rmap, rp = te_tables(df.loc[is22], route[is22], m)
+    omap, op = te_tables(df.loc[is22], oh[is22], m)
     idx = np.flatnonzero(years == 2023)
     future = pd.Series(years == 2023, index=df.index)
     df.loc[future, "TE_ROUTE_MOD"] = [rmap.get(k, rp)[0] for k in route[idx]]
@@ -162,7 +147,6 @@ def add_te_oof(df, m=20):
 
 
 def balance_indices(y, ratio=1.0, seed=RANDOM_STATE):
-    """Random undersampling: positional indices keeping at most ratio * (minority count) rows per class."""
     y = np.asarray(y)
     classes, counts = np.unique(y, return_counts=True)
     cap = int(counts.min() * ratio)
@@ -178,7 +162,6 @@ def class_fractions(y):
 
 
 def evaluate(y_true, y_pred, proba):
-    """Return a flat dict of classification metrics (macro + per-class)."""
     labels = list(range(len(CLASS_NAMES)))
     m = {
         "f1_macro": f1_score(y_true, y_pred, average="macro", labels=labels, zero_division=0),
@@ -197,7 +180,6 @@ def evaluate(y_true, y_pred, proba):
 
 
 def ranking_metrics(y_true, proba):
-    """One-vs-rest ROC-AUC and average precision per class (+ macro). Absent classes are skipped."""
     y_true = np.asarray(y_true)
     onehot = label_binarize(y_true, classes=list(range(len(CLASS_NAMES))))
     out = {}
@@ -213,19 +195,17 @@ def ranking_metrics(y_true, proba):
     return out
 
 
-def _log_fig(fig, name):
+def log_fig(fig, name):
     fig.tight_layout()
     mlflow.log_figure(fig, f"plots/{name}")
     plt.close(fig)
 
 
 def log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, train_frac, train_bal_frac, feature_cols):
-    """Plots (plots/), reports, per-class table, feature importance, curves, source."""
     labels = list(range(len(CLASS_NAMES)))
     onehot = label_binarize(y_test, classes=labels)
     x = np.arange(len(CLASS_NAMES))
 
-    # Confusion matrix: counts, by true class (recall), by predicted class (precision).
     fig, axes = plt.subplots(1, 3, figsize=(18, 5))
     titles = ("counts", "normalised by true class (recall)", "normalised by predicted class (precision)")
     for ax, norm, title in zip(axes, (None, "true", "pred"), titles):
@@ -234,13 +214,12 @@ def log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, t
             normalize=norm, ax=ax, colorbar=False,
         )
         ax.set_title(f"Confusion matrix\n{title}", fontsize=10)
-    _log_fig(fig, "confusion_matrix.png")
+    log_fig(fig, "confusion_matrix.png")
     mlflow.log_dict(
         {"labels": CLASS_NAMES, "matrix": confusion_matrix(y_test, preds, labels=labels).tolist()},
         "confusion_matrix.json",
     )
 
-    # Per-class F1: model vs majority baseline.
     fig, ax = plt.subplots(figsize=(7, 4))
     ax.bar(x - 0.2, [metrics[f"f1_{c}"] for c in CLASS_NAMES], 0.4, label="model")
     ax.bar(x + 0.2, [baseline[f"f1_{c}"] for c in CLASS_NAMES], 0.4, label="majority baseline")
@@ -249,9 +228,8 @@ def log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, t
     ax.set_ylabel("F1")
     ax.set_title(f"Per-class F1 (macro-F1 {metrics['f1_macro']:.3f})")
     ax.legend()
-    _log_fig(fig, "f1_per_class.png")
+    log_fig(fig, "f1_per_class.png")
 
-    # Precision-recall and ROC curves, one-vs-rest.
     fig_pr, ax_pr = plt.subplots(figsize=(6, 5))
     fig_roc, ax_roc = plt.subplots(figsize=(6, 5))
     fig_cal, ax_cal = plt.subplots(figsize=(6, 5))
@@ -274,9 +252,8 @@ def log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, t
     for fig, ax, name in ((fig_pr, ax_pr, "pr_curves.png"), (fig_roc, ax_roc, "roc_curves.png"),
                           (fig_cal, ax_cal, "calibration.png")):
         ax.legend()
-        _log_fig(fig, name)
+        log_fig(fig, name)
 
-    # Class distribution: train true vs test true vs test predicted.
     fig, ax = plt.subplots(figsize=(7, 4))
     for off, (lab, frac) in zip((-0.3, -0.1, 0.1, 0.3), (
         ("train original", train_frac),
@@ -289,7 +266,7 @@ def log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, t
     ax.set_ylabel("fraction of flights")
     ax.set_title("Class distribution")
     ax.legend()
-    _log_fig(fig, "class_distribution.png")
+    log_fig(fig, "class_distribution.png")
 
     mlflow.log_dict(
         classification_report(y_test, preds, labels=labels, target_names=CLASS_NAMES,
@@ -319,12 +296,11 @@ def log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, t
         )
         fig, ax = plt.subplots(figsize=(8, 6))
         lgb.plot_importance(model.booster_, importance_type=imp, ax=ax, max_num_features=15)
-        _log_fig(fig, f"feature_importance_{imp}.png")
+        log_fig(fig, f"feature_importance_{imp}.png")
 
     mlflow.log_dict({"features": feature_cols, "categorical": CATEGORICAL_COLS}, "features.json")
     mlflow.log_artifact(__file__, artifact_path="source")
 
-    # Learning curves (train vs test multi_logloss per boosting iteration): step metrics + plot.
     curves = model.evals_result_
     train_curve, test_curve = curves["training"]["multi_logloss"], curves["valid_1"]["multi_logloss"]
     for i, (tr, te) in enumerate(zip(train_curve, test_curve), start=1):
@@ -334,11 +310,10 @@ def log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, t
     ax.plot(test_curve, label="test")
     ax.set(xlabel="boosting iteration", ylabel="multi_logloss", title="Learning curve")
     ax.legend()
-    _log_fig(fig, "learning_curve.png")
+    log_fig(fig, "learning_curve.png")
 
 
 def train_model():
-    """Train LightGBM flight-delay classifiers (3 classes) and log results to MLflow."""
     mlflow_uri = resolve_tracking_uri()
     mlflow.set_tracking_uri(mlflow_uri)
     mlflow.set_experiment(EXP_NAME)
@@ -347,7 +322,6 @@ def train_model():
 
     print(f"Loading {FEATURES_PARQUET_PATH} (sample_frac={SAMPLE_FRAC})...")
     df = load_flight_data()
-    # Categories seen in training: the served model maps anything else to NaN.
     categories = {c: df[c].cat.categories.tolist() for c in CATEGORICAL_COLS}
 
     lookups_path = Path(FEATURES_PARQUET_PATH).with_name("lookups.json")
@@ -360,11 +334,15 @@ def train_model():
     train_df = df[df["YEAR"] == 2022].drop(columns=["YEAR"])
     test_df = df[df["YEAR"] == 2023].drop(columns=["YEAR"])
 
-    feature_cols = list(MODEL_FEATURES)
+    feature_cols = [c for c in MODEL_FEATURES if c not in DROP_FEATURES]
+    cats = [c for c in CATEGORICAL_COLS if c in feature_cols]
+    unknown = [c for c in DROP_FEATURES if c not in MODEL_FEATURES]
+    if unknown:
+        raise EnvironmentError(f"DROP_FEATURES not in MODEL_FEATURES: {unknown}")
+    print(f"Features: {len(feature_cols)}/{len(MODEL_FEATURES)}" + (f" (dropped {DROP_FEATURES})" if DROP_FEATURES else ""))
     X_train, y_train = train_df[feature_cols], label_codes(train_df[TARGET])
     X_test, y_test = test_df[feature_cols], label_codes(test_df[TARGET])
 
-    # Original (pre-balancing) training distribution: used for the baseline.
     train_frac, test_frac = class_fractions(y_train), class_fractions(y_test)
     n_train_original = len(X_train)
     majority = int(np.argmax(np.bincount(y_train, minlength=len(CLASS_NAMES))))
@@ -372,7 +350,6 @@ def train_model():
     print(f"train class fractions (original): {dict(zip(CLASS_NAMES, train_frac.round(4).tolist()))}")
     print(f"test  class fractions: {dict(zip(CLASS_NAMES, test_frac.round(4).tolist()))}")
 
-    # Balance the TRAINING set only (test set is never resampled).
     if BALANCE_STRATEGY == "undersample":
         idx = balance_indices(y_train, UNDERSAMPLE_RATIO)
         X_train, y_train, train_df = X_train.iloc[idx], y_train[idx], train_df.iloc[idx]
@@ -388,7 +365,6 @@ def train_model():
           f"class_weight={cw} (weight_power={WEIGHT_POWER})")
     print(f"train class fractions (fit): {dict(zip(CLASS_NAMES, train_bal_frac.round(4).tolist()))}")
 
-    # Baseline: always predict the majority class of the ORIGINAL training data.
     baseline_pred = np.full(len(y_test), majority)
     baseline_proba = np.tile(train_frac.clip(1e-15), (len(y_test), 1))
     baseline = evaluate(y_test, baseline_pred, baseline_proba)
@@ -425,8 +401,6 @@ def train_model():
     best_params = None
     sweep_rows = []
 
-    # Group the hyperparameter sweep under one parent run so the child
-    # runs show up nested together in the MLflow UI.
     sweep_name = f"sweep_sf{SAMPLE_FRAC}_{COMMIT_SHA[:8]}"
     with mlflow.start_run(run_name=sweep_name):
         mlflow.set_tags(env_tags)
@@ -467,7 +441,9 @@ def train_model():
                     "n_train": len(X_train),
                     "n_test": len(X_test),
                     "n_features": len(feature_cols),
-                    "n_categorical": len(CATEGORICAL_COLS),
+                    "n_categorical": len(cats),
+                    "rotation_lookback_days": LOOKBACK_DAYS,
+                    "drop_features": ",".join(DROP_FEATURES),
                 })
                 mlflow.log_metrics(data_metrics)
                 mlflow.log_input(mlflow.data.from_pandas(
@@ -482,7 +458,7 @@ def train_model():
 
                 start = time.time()
                 model.fit(
-                    X_train, y_train, categorical_feature=CATEGORICAL_COLS,
+                    X_train, y_train, categorical_feature=cats,
                     eval_set=[(X_train, y_train), (X_test, y_test)],
                     eval_metric="multi_logloss",
                 )
@@ -512,12 +488,12 @@ def train_model():
 
                 log_run_artifacts(model, X_train, y_test, preds, proba, metrics, baseline, train_frac, train_bal_frac, feature_cols)
 
-                # Serving contract: raw BTS columns in, label strings out. No signature on purpose:
-                # the API sends ~35 raw columns and any of them may be NaN/missing.
                 mlflow.pyfunc.log_model(
                     name="model",
-                    python_model=FlightDelayModel(model, categories, lookups, te),
-                    code_paths=[str(Path(__file__).with_name("flight_model.py"))],
+                    python_model=FlightDelayModel(model, categories, lookups, te, feature_cols),
+                    code_paths=[str(Path(__file__).with_name("flight_model.py")),
+                                str(Path(__file__).resolve().parents[1] / "preprocessing" / "rotation.py"),
+                                str(Path(__file__).resolve().parents[1] / "preprocessing" / "recency.py")],
                 )
                 if lookups:
                     mlflow.log_dict(lookups, "lookups.json")
@@ -541,10 +517,8 @@ def train_model():
         mlflow.log_metric("best_f1_macro", best_f1)
         mlflow.log_table(pd.DataFrame(sweep_rows), "sweep_summary.json")
 
-    # Tag the winning child run so it's identifiable at a glance in the UI.
     client.set_tag(best_run_id, "best_model", "true")
 
-    # Register the best model
     print(f"\nBest model: {best_params}, f1_macro={best_f1:.4f}")
     print(f"Best run ID: {best_run_id}")
 
@@ -565,9 +539,6 @@ def train_model():
                 ),
             )
         except Exception as desc_err:
-            # Known limitation of the local file-based MLflow registry
-            # (MLflow 3.x) when a logged model has linked metrics; harmless
-            # to skip, aliasing below is what actually matters.
             print(f"WARNING: could not set model version description: {desc_err}")
 
         client.set_registered_model_alias(
@@ -582,7 +553,7 @@ def train_model():
         print(f"ERROR: Failed to register/promote model: {e}")
         print(f"Model URI: {model_uri}")
         print(f"MLflow tracking URI: {mlflow_uri}")
-        raise  # Re-raise to fail the CI pipeline if registration fails
+        raise
 
     return best_run_id, best_f1, baseline_f1
 
@@ -594,6 +565,5 @@ if __name__ == "__main__":
     print(f"Best run ID: {run_id}")
     print(f"Best macro-F1: {f1:.4f} (majority-baseline macro-F1: {baseline_f1:.4f})")
 
-    # Sanity floor: the model must beat always predicting the majority class.
     assert f1 > baseline_f1, f"Model macro-F1 {f1:.4f} did not beat majority-baseline {baseline_f1:.4f}"
     print("✓ Model beats majority baseline")
