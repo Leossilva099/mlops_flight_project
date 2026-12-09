@@ -10,6 +10,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from serving.app import FLIGHT_FIELDS, app
+from preprocessing.rotation import ROTATION_FEATURES
+from preprocessing.recency import RECENCY_FEATURES
+
+CONTEXT_FEATURES = ROTATION_FEATURES + RECENCY_FEATURES
 
 # Each test origin maps to a distinct label so the response order can be checked.
 LABEL_BY_ORIGIN = {"CMH": "on_time", "ORD": "moderate_delay", "JFK": "severe_delay"}
@@ -192,7 +196,7 @@ def test_classify_accepts_single_column_dataframe_output(client, mock_model):
 def test_model_input_has_fixed_columns_and_dtypes(client, mock_model):
     client.post("/classify", json={"instances": [flight()]})
     frame = model_frame(mock_model)
-    assert list(frame.columns) == list(FLIGHT_FIELDS)
+    assert list(frame.columns) == list(FLIGHT_FIELDS) + CONTEXT_FEATURES
     for name, kind in FLIGHT_FIELDS.items():
         assert frame[name].dtype == ("float64" if kind == "numeric" else "object"), name
     assert frame.loc[0, "DISTANCE"] == 323.0
@@ -238,8 +242,8 @@ def test_one_bad_record_does_not_reject_the_batch(client, mock_model):
     labels = response.json()["classifications"]
     assert len(labels) == len(instances)
     assert labels[0] == "severe_delay" and labels[-1] == "moderate_delay"
-    # Non-object records reach the model as all-NaN rows.
-    assert model_frame(mock_model).iloc[1:6].isna().all().all()
+    # Non-object records reach the model as all-NaN rows (context columns are filled from the batch).
+    assert model_frame(mock_model).iloc[1:6][list(FLIGHT_FIELDS)].isna().all().all()
 
 
 # --- /classify: request structure errors ---------------------------------------

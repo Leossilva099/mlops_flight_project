@@ -79,6 +79,18 @@ def make_synthetic_flight_df(n=600, seed=42):
         "PREV_LEG_DEST": pd.Categorical(rng.choice(AIRPORTS, n)),
         "PREV_LEG_DISTANCE": rng.uniform(100, 3000, n).astype("float32"),
         "REPOSITIONED": rng.randint(0, 2, n).astype("float32"),
+        "H_TAIL_ARR_MEAN_3D": rng.normal(5, 20, n).astype("float32"),
+        "H_TAIL_DELAY_RATE_7D": rng.uniform(0, 0.4, n).astype("float32"),
+        "H_TAIL_LAST_LEG_ARR_DELAY": rng.normal(5, 25, n).astype("float32"),
+        "H_TAIL_TURN_MEAN_7D": rng.uniform(30, 120, n).astype("float32"),
+        "H_TURN_VS_TAIL_MEAN": rng.normal(0, 15, n).astype("float32"),
+        "H_ORIGIN_HOUR_ARR_MEAN_7D": rng.normal(8, 10, n).astype("float32"),
+        "H_DEST_HOUR_ARR_MEAN_7D": rng.normal(8, 10, n).astype("float32"),
+        "H_ORIGIN_DAY_ARR_MEAN_7D": rng.normal(8, 10, n).astype("float32"),
+        "H_ROUTE_HOUR_ARR_MEAN_7D": rng.normal(8, 10, n).astype("float32"),
+        "H_CARRIER_HOUR_ARR_MEAN_7D": rng.normal(8, 10, n).astype("float32"),
+        "H_CARRIER_ROUTE_ARR_MEAN_7D": rng.normal(8, 10, n).astype("float32"),
+        "H_ORIGIN_HOUR_SHARE_7D": rng.uniform(0, 0.3, n).astype("float32"),
     })
     delay = df["DISTANCE"] * 0.025 + rng.normal(0, 5, n)
     df[TARGET] = pd.cut(delay, [-np.inf, 15, 60, np.inf], labels=CLASS_NAMES, right=False)

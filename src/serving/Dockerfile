@@ -1,4 +1,5 @@
-# Build context: src/serving  (docker build -f src/serving/Dockerfile src/serving)
+# Build context: repo root  (docker build -f src/serving/Dockerfile .)
+# Only the serving app and the shared feature modules are copied; see .dockerignore.
 
 # ---- Build stage: resolve runtime dependencies into /app/.venv ----
 FROM python:3.13-slim AS builder
@@ -13,7 +14,7 @@ WORKDIR /app
 
 # Copied before the code so this layer stays cached until the lockfile changes.
 # --no-dev leaves out the test-only packages (pytest, httpx, requests).
-COPY pyproject.toml uv.lock .python-version ./
+COPY src/serving/pyproject.toml src/serving/uv.lock src/serving/.python-version ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 # ---- Runtime stage: only the virtualenv and the app, no uv ----
@@ -28,7 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-COPY app.py store.py ./
+COPY src/serving/app.py src/serving/store.py ./
+# Shared feature engineering, imported flat at runtime (`from rotation import ...`).
+COPY src/preprocessing/rotation.py src/preprocessing/recency.py ./
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1

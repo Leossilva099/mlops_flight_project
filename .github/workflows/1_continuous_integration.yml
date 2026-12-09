@@ -56,7 +56,7 @@ jobs:
       - name: Build serving image
         uses: docker/build-push-action@v5
         with:
-          context: ./src/serving
+          context: .
           file: ./src/serving/Dockerfile
           platforms: linux/amd64
           push: false

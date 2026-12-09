@@ -1,4 +1,3 @@
-"""FastAPI inference service for flight arrival delay severity."""
 import logging
 import math
 import os
@@ -10,12 +9,18 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
-try:  # `serving.store` when imported as a package (tests), `store` in the image.
+try:
     from .store import PredictionStore
 except ImportError:
     from store import PredictionStore
 
-# Reuse uvicorn's logger so messages show up in `docker logs`.
+try:
+    from preprocessing.recency import WINDOW_DAYS as RECENCY_WINDOW_DAYS, add_recency_features
+    from preprocessing.rotation import LOOKBACK_DAYS, add_rotation_features
+except ImportError:
+    from recency import WINDOW_DAYS as RECENCY_WINDOW_DAYS, add_recency_features
+    from rotation import LOOKBACK_DAYS, add_rotation_features
+
 logger = logging.getLogger("uvicorn.error")
 
 LABELS = ("on_time", "moderate_delay", "severe_delay")
@@ -23,10 +28,6 @@ Label = Literal["on_time", "moderate_delay", "severe_delay"]
 
 NUMERIC, CATEGORICAL = "numeric", "categorical"
 
-# Raw BTS fields passed to the model, in this column order, with the type each
-# value is coerced to. This is the only place to edit once the evaluation
-# server's field list is confirmed. Fields not listed here are ignored; missing
-# or unparseable values become NaN for the model's preprocessing to handle.
 FLIGHT_FIELDS = {
     "YEAR": NUMERIC,
     "QUARTER": NUMERIC,
@@ -72,10 +73,7 @@ TRUE_VALUES = {"1", "true", "yes"}
 
 
 class ClassifyRequest(BaseModel):
-    # Records are deliberately untyped: a malformed record is coerced to NaNs
-    # instead of rejecting the whole batch.
     instances: list[Any] = Field(min_length=1)
-    # Sent by the leaderboard; stored so /labels can be joined back on request_id.
     request_id: Any = None
     mode: Any = None
 
@@ -85,20 +83,19 @@ class ClassifyResponse(BaseModel):
 
 
 class DummyModel:
-    """Stand-in used when SERVING_DUMMY_MODE is set; never contacts MLflow."""
 
     def predict(self, frame: pd.DataFrame) -> list[str]:
         return ["on_time"] * len(frame)
 
 
-def _required_env(name: str) -> str:
+def required_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
         raise RuntimeError(f"Missing required env var: {name}")
     return value
 
 
-def _chunk_size() -> int:
+def chunk_size() -> int:
     raw = os.getenv("PREDICT_CHUNK_SIZE", str(DEFAULT_CHUNK_SIZE))
     try:
         size = int(raw)
@@ -109,36 +106,34 @@ def _chunk_size() -> int:
     return size
 
 
-def _model_uri(state) -> str:
+def model_uri(state) -> str:
     return f"models:/{state.model_name}@{state.model_alias}"
 
 
-def _load_model(model_uri: str):
-    import mlflow.pyfunc  # Imported lazily so dummy mode never loads MLflow.
+def load_model(model_uri: str):
+    import mlflow.pyfunc
 
     return mlflow.pyfunc.load_model(model_uri=model_uri)
 
 
-def _model_version(state) -> str | None:
-    """Registry version the alias points to (e.g. "7"), stored with each prediction; None if unknown."""
+def model_version_of(state) -> str | None:
     try:
         from mlflow import MlflowClient
 
         return str(MlflowClient().get_model_version_by_alias(state.model_name, state.model_alias).version)
     except Exception:
         logger.warning("Could not resolve the version behind %s; predictions are stored without it",
-                       _model_uri(state), exc_info=True)
+                       model_uri(state), exc_info=True)
         return None
 
 
-def _open_store() -> PredictionStore | None:
+def open_store() -> PredictionStore | None:
     path = os.getenv("SERVING_DB_PATH", DEFAULT_DB_PATH)
     try:
         store = PredictionStore(path)
         logger.info("Storing predictions and labels in %s", path)
         return store
     except Exception:
-        # Serving predictions matters more than recording them: start anyway.
         logger.exception("Could not open prediction store at %s; predictions will not be stored", path)
         return None
 
@@ -146,13 +141,13 @@ def _open_store() -> PredictionStore | None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     state = app.state
-    state.model_name = _required_env("MLFLOW_MODEL_NAME")
-    state.model_alias = _required_env("MODEL_ALIAS")
+    state.model_name = required_env("MLFLOW_MODEL_NAME")
+    state.model_alias = required_env("MODEL_ALIAS")
     state.dummy = os.getenv("SERVING_DUMMY_MODE", "").strip().lower() in TRUE_VALUES
-    state.chunk_size = _chunk_size()
+    state.chunk_size = chunk_size()
     state.model = None
     state.model_version = None
-    state.store = _open_store()
+    state.store = open_store()
 
     if state.dummy:
         state.model = DummyModel()
@@ -160,19 +155,18 @@ async def lifespan(app: FastAPI):
         logger.info("Dummy mode: every record is classified as on_time; MLflow is not contacted.")
     else:
         try:
-            state.model = _load_model(_model_uri(state))
-            state.model_version = _model_version(state)
-            logger.info("Loaded model %s (version %s)", _model_uri(state), state.model_version)
+            state.model = load_model(model_uri(state))
+            state.model_version = model_version_of(state)
+            logger.info("Loaded model %s (version %s)", model_uri(state), state.model_version)
         except Exception:
-            # Start anyway so /health can report it; POST /reload retries.
-            logger.exception("Could not load model %s at startup", _model_uri(state))
+            logger.exception("Could not load model %s at startup", model_uri(state))
     yield
 
 
 app = FastAPI(title="Flight delay severity classifier", lifespan=lifespan)
 
 
-def _to_number(value: Any) -> float:
+def to_number(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return math.nan
     try:
@@ -182,7 +176,7 @@ def _to_number(value: Any) -> float:
     return number if math.isfinite(number) else math.nan
 
 
-def _to_category(value: Any) -> Any:
+def to_category(value: Any) -> Any:
     if isinstance(value, str):
         return value.strip() or np.nan
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
@@ -190,19 +184,18 @@ def _to_category(value: Any) -> Any:
     return np.nan
 
 
-def _records_to_frame(records: list[Any]) -> pd.DataFrame:
-    """Build the model input with a fixed set of columns and dtypes."""
+def records_to_frame(records: list[Any]) -> pd.DataFrame:
     rows = [record if isinstance(record, dict) else {} for record in records]
     columns = {}
     for name, kind in FLIGHT_FIELDS.items():
         if kind == NUMERIC:
-            columns[name] = pd.Series([_to_number(row.get(name)) for row in rows], dtype="float64")
+            columns[name] = pd.Series([to_number(row.get(name)) for row in rows], dtype="float64")
         else:
-            columns[name] = pd.Series([_to_category(row.get(name)) for row in rows], dtype="object")
+            columns[name] = pd.Series([to_category(row.get(name)) for row in rows], dtype="object")
     return pd.DataFrame(columns)
 
 
-def _as_labels(predictions: Any, expected: int) -> list[str]:
+def as_labels(predictions: Any, expected: int) -> list[str]:
     if isinstance(predictions, pd.DataFrame):
         if predictions.shape[1] != 1:
             raise ValueError(f"model returned {predictions.shape[1]} output columns, expected 1")
@@ -216,12 +209,27 @@ def _as_labels(predictions: Any, expected: int) -> list[str]:
     return [str(value) for value in values]
 
 
-def _predict_labels(model, records: list[Any], chunk_size: int) -> list[str]:
-    """Predict in fixed-size chunks to bound memory use on large batches."""
+def attach_context(frame: pd.DataFrame, store: PredictionStore | None, mode: Any) -> pd.DataFrame:
+    if store is None:
+        return add_recency_features(add_rotation_features(frame), None)
+    dates = pd.to_datetime(frame["FL_DATE"], errors="coerce").dropna()
+    if dates.empty:
+        return add_recency_features(add_rotation_features(frame), None)
+    start = (dates.min() - pd.Timedelta(days=max(LOOKBACK_DAYS, RECENCY_WINDOW_DAYS))).date().isoformat()
+    try:
+        history = store.flight_history(None, start, dates.max().date().isoformat(), mode=mode)
+    except Exception:
+        logger.exception("Could not read flight history; computing context from the request only")
+        history = None
+    frame = add_rotation_features(frame, history)
+    return add_recency_features(frame, history)
+
+
+def predict_labels(model, frame: pd.DataFrame, chunk_size: int) -> list[str]:
     labels = []
-    for start in range(0, len(records), chunk_size):
-        chunk = records[start:start + chunk_size]
-        labels.extend(_as_labels(model.predict(_records_to_frame(chunk)), len(chunk)))
+    for start in range(0, len(frame), chunk_size):
+        chunk = frame.iloc[start:start + chunk_size]
+        labels.extend(as_labels(model.predict(chunk), len(chunk)))
     return labels
 
 
@@ -257,15 +265,13 @@ def model_info(request: Request):
 
 @app.post("/classify", response_model=ClassifyResponse)
 def classify(body: ClassifyRequest, request: Request):
-    # A plain `def` runs in FastAPI's thread pool, so a slow predict does not
-    # block the event loop.
     state = request.app.state
-    # Read once so a concurrent /reload can't switch models mid-batch.
     model, model_version = state.model, state.model_version
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded. POST /reload to retry loading it.")
     try:
-        labels = _predict_labels(model, body.instances, state.chunk_size)
+        frame = attach_context(records_to_frame(body.instances), state.store, body.mode)
+        labels = predict_labels(model, frame, state.chunk_size)
     except Exception as exc:
         logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}")
@@ -273,16 +279,13 @@ def classify(body: ClassifyRequest, request: Request):
         try:
             state.store.save_predictions(body.request_id, body.mode, body.instances, labels, model_version)
         except Exception:
-            # The answer is still returned: a storage problem must not cost a scored request.
             logger.exception("Could not store predictions for request %s", body.request_id)
     return ClassifyResponse(classifications=labels)
 
 
 @app.post("/labels")
 def receive_labels(body: dict[str, Any], request: Request):
-    """Real outcomes sent by the leaderboard for an earlier /classify request."""
     store = request.app.state.store
-    # Any non-200 answer makes the leaderboard retry the delivery later.
     if store is None:
         raise HTTPException(status_code=503, detail="Prediction store unavailable; labels not saved.")
     try:
@@ -299,13 +302,13 @@ def reload_model(request: Request):
     if state.dummy:
         return {"message": "Dummy mode: nothing to reload."}
     try:
-        model = _load_model(_model_uri(state))
+        model = load_model(model_uri(state))
     except Exception as exc:
-        logger.exception("Could not reload model %s", _model_uri(state))
-        raise HTTPException(status_code=502, detail=f"Failed to load model {_model_uri(state)}: {exc}")
-    state.model_version = _model_version(state)
+        logger.exception("Could not reload model %s", model_uri(state))
+        raise HTTPException(status_code=502, detail=f"Failed to load model {model_uri(state)}: {exc}")
+    state.model_version = model_version_of(state)
     state.model = model
-    return {"message": f"Model {_model_uri(state)} reloaded successfully.", "model_version": state.model_version}
+    return {"message": f"Model {model_uri(state)} reloaded successfully.", "model_version": state.model_version}
 
 
 if __name__ == "__main__":
