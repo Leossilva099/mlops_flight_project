@@ -72,7 +72,7 @@ jobs:
           BALANCE_STRATEGY: none
           CLASS_WEIGHT: none
           WEIGHT_POWER: "0.75"
-          SAMPLE_FRAC: "0.3"
+          SAMPLE_FRAC: "0.1"
         run: |
           docker run --rm \
             -v ${{ github.workspace }}/data:/app/data:ro \

@@ -1,3 +1,4 @@
+import gc
 import hashlib
 import json
 import os
@@ -333,6 +334,8 @@ def train_model():
 
     train_df = df[df["YEAR"] == 2022].drop(columns=["YEAR"])
     test_df = df[df["YEAR"] == 2023].drop(columns=["YEAR"])
+    del df
+    gc.collect()
 
     feature_cols = [c for c in MODEL_FEATURES if c not in DROP_FEATURES]
     cats = [c for c in CATEGORICAL_COLS if c in feature_cols]
@@ -422,6 +425,13 @@ def train_model():
                             **{f"baseline_{k}": v for k, v in baseline.items()
                                if k in ("f1_macro", "accuracy", "balanced_accuracy", "log_loss")}})
 
+        mlflow.log_input(mlflow.data.from_pandas(
+            train_df, name=f"flights_2022_train_{BALANCE_STRATEGY}", targets=TARGET), context="training")
+        mlflow.log_input(mlflow.data.from_pandas(
+            test_df, name="flights_2023_test", targets=TARGET), context="testing")
+        del train_df, test_df
+        gc.collect()
+
         for params in HYPERPARAMS:
             run_name = f"n{params['n_estimators']}_leaves{params['num_leaves']}_lr{params['learning_rate']}"
             with mlflow.start_run(run_name=run_name, nested=True) as run:
@@ -446,11 +456,6 @@ def train_model():
                     "drop_features": ",".join(DROP_FEATURES),
                 })
                 mlflow.log_metrics(data_metrics)
-                mlflow.log_input(mlflow.data.from_pandas(
-                    train_df, name=f"flights_2022_train_{BALANCE_STRATEGY}", targets=TARGET), context="training")
-                mlflow.log_input(mlflow.data.from_pandas(
-                    test_df, name="flights_2023_test", targets=TARGET), context="testing")
-
                 model = lgb.LGBMClassifier(
                     objective="multiclass", class_weight=cw,
                     random_state=RANDOM_STATE, **params,
@@ -506,6 +511,9 @@ def train_model():
                     **{f"f1_{c}": metrics[f"f1_{c}"] for c in CLASS_NAMES},
                     "fit_seconds": fit_seconds,
                 })
+
+                del model, proba, preds
+                gc.collect()
 
                 if metrics["f1_macro"] > best_f1:
                     best_f1 = metrics["f1_macro"]
