@@ -88,7 +88,7 @@ jobs:
             -e SAMPLE_FRAC \
             ${{ env.IMAGE_PREFIX }}/training:${{ env.SHA }}
 
-      # Start the API (dummy mode until the flight model is integrated)
+      
       - run: docker pull ${{ env.IMAGE_PREFIX }}/serving:${{ env.SHA }}
       - name: Start serving container
         env:

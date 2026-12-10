@@ -31,9 +31,11 @@ jobs:
       - run: uv sync --project src/serving
       - run: uv run --project src/serving pytest src/tests/test_api.py -v
       - run: uv run pytest src/tests/test_train.py -v
-      
+
   build-images:
-    # Passed tests, now build docker images for training and serving
+    # Passed tests, now build docker images for training and serving.
+    # Pull requests only build the images (to catch broken Dockerfiles before merging);
+    # images are pushed to GHCR only for main and manual runs, so PRs don't fill the registry.
     runs-on: ubuntu-latest
     needs: test-unit
     steps:
@@ -66,20 +68,23 @@ jobs:
 
       # Log in to GitHub Container Registry (GHCR)
       # This is the repository where we will upload our images
-      - uses: docker/login-action@v3
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-
       - name: Set lowercase image prefix
+        if: github.event_name != 'pull_request'
         run: echo "IMAGE_PREFIX=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
 
       # Tag training image with current commit sha
       # This image will not be used anymore, thus will not be promoted to staging or production so it is linked only to the commit
       # Push training image to repository
       - name: Push training image
+        if: github.event_name != 'pull_request'
         run: |
           docker tag training:${{ github.sha }} ${{ env.IMAGE_PREFIX }}/training:${{ github.sha }}
           docker push ${{ env.IMAGE_PREFIX }}/training:${{ github.sha }}
@@ -87,6 +92,7 @@ jobs:
       # Tag serving image with commit sha; this image will be used for further testing in the following workflows
       # Push serving image to repository
       - name: Push serving staging image
+        if: github.event_name != 'pull_request'
         run: |
           docker tag serving:${{ github.sha }} ${{ env.IMAGE_PREFIX }}/serving:${{ github.sha }}
           docker push ${{ env.IMAGE_PREFIX }}/serving:${{ github.sha }}
