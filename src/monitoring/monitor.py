@@ -1,4 +1,4 @@
-"""Live model monitoring: performance, subgroups, input drift and alarms.
+"""Live model monitoring: performance, input drift, prediction mix, and three alarms.
 
 Reads the prediction store written by the serving API (live rows only: sandbox and
 manual test traffic are ignored) and compares it with a reference built once from the
@@ -35,20 +35,23 @@ PSI_BINS = 10
 TOP_CATEGORIES = 30  # categorical PSI: the 30 largest reference categories + "other"
 KS_SAMPLE = 5000     # reference values kept per numeric input for the KS test
 
-# Alarm thresholds: starting values, to be tuned once more live data exists.
-PSI_LIMIT = 0.25            # input alarm: any input's PSI above this on a day
-BASELINE_GAP_LIMIT = 0.05   # error alarm: accuracy more than 5 points below always-on_time ...
-CONSECUTIVE_DAYS = 2        # ... on this many fully labelled days in a row
+# The three alarms. Main metric: macro-F1, the metric the models are selected on.
+# Always predicting on_time scores about 0.30 macro-F1 (perfect on one class, 0 on two).
+# 1. Performance: macro-F1 below always-on_time's, or more than F1_DROP_LIMIT below its
+#    median over the previous days, on CONSECUTIVE_DAYS fully labelled days in a row.
+CONSECUTIVE_DAYS = 2
+F1_DROP_LIMIT = 0.05
+# 2. Input drift: any input's PSI above PSI_LIMIT on a finished day.
+PSI_LIMIT = 0.25
+# 3. Prediction mix: the share of flights predicted as delayed moves more than
+#    MIX_JUMP_LIMIT away from its median over the previous days.
+MIX_JUMP_LIMIT = 0.10
+
+HISTORY_DAYS = 7            # "previous days" = up to the last 7 ...
+MIN_HISTORY = 3             # ... and at least 3 of them
 LABELLED_COMPLETE = 0.95    # a day counts as labelled once 95% of its flights have a label
-MIX_JUMP_LIMIT = 0.10       # prediction-mix alarm: predicted delay share moves this much ...
-MIX_HISTORY_DAYS = 7        # ... away from its median over up to this many previous days
-MIX_MIN_HISTORY = 3         #     of the same model version
-UNSEEN_LIMIT = 0.05         # territory alarm: flights from/to airports never seen in training
-MIN_GROUP_FLIGHTS = 500     # subgroups with fewer labelled flights are not judged
-SUBGROUP_DROP_LIMIT = 0.10  # subgroup alarm: its accuracy gap worsens by more than this
-WEAK_GAP_LIMIT = 0.15       # weak-subgroup alarm: accuracy this far below its always-on_time
-MAX_WEAK_ALARMS = 10        # report at most the 10 weakest groups per column as alarms
-RECENT_DAYS = 7             # subgroups: recent window compared with the days before it
+RECENT_DAYS = 7             # airlines and airports (dashboard only): the last 7 labelled days ...
+MIN_GROUP_FLIGHTS = 1000    # ... for groups with at least 1000 labelled flights
 
 
 # --- Small building blocks ------------------------------------------------------------
@@ -94,11 +97,6 @@ def categorical_psi(reference_shares, values):
     observed = values.value_counts(normalize=True)
     new = [float(observed.get(c, 0.0)) for c in top]
     return psi(ref + [max(0.0, 1 - sum(ref))], new + [max(0.0, 1 - sum(new))])
-
-
-def unseen_share(reference_shares, values):
-    values = pd.Series(values).dropna().astype(str)
-    return float((~values.isin(list(reference_shares))).mean()) if len(values) else float("nan")
 
 
 # --- Reference --------------------------------------------------------------------------
@@ -166,20 +164,32 @@ def load_live(db_path, since=None, days=None):
 
 # --- Reports ----------------------------------------------------------------------------
 
+def macro_f1(predicted, true):
+    """Mean of the per-class F1 over the three labels (a class never predicted nor true counts 0)."""
+    predicted, true = np.asarray(predicted, dtype=object), np.asarray(true, dtype=object)
+    if not len(true):
+        return np.nan
+    scores = []
+    for label in LABELS:
+        tp = np.sum((predicted == label) & (true == label))
+        wrong = np.sum((predicted == label) != (true == label))  # false positives + false negatives
+        scores.append(2 * tp / (2 * tp + wrong) if tp else 0.0)
+    return float(np.mean(scores))
+
+
 def daily_report(live, reference):
-    """One row per flight date: performance against always-on_time, class mix, input drift."""
+    """One row per flight date: macro-F1 (and always-on_time's), accuracy, class mix, input drift."""
     rows = []
     for date, day in live.groupby("fl_date", sort=True):
         labelled = day[day["label"].notna()]
         correct = (labelled["prediction"] == labelled["label"]).mean() if len(labelled) else np.nan
-        baseline = (labelled["label"] == "on_time").mean() if len(labelled) else np.nan
         row = {
             "fl_date": date,
             "flights": len(day),
             "labelled_share": round(len(labelled) / len(day), 3),
-            "accuracy": correct,
-            "always_on_time": baseline,
-            "gap": correct - baseline,
+            "macro_f1": macro_f1(labelled["prediction"], labelled["label"]),
+            "macro_f1_always_on_time": macro_f1(["on_time"] * len(labelled), labelled["label"]),
+            "accuracy": correct,  # kept next to macro-F1: it is the leaderboard's metric
             "predicted_delay_share": (day["prediction"] != "on_time").mean(),
             "true_delay_share": (labelled["label"] != "on_time").mean() if len(labelled) else np.nan,
         }
@@ -187,11 +197,8 @@ def daily_report(live, reference):
             row[f"psi_{col}"] = numeric_psi(reference["numeric"][col], day[col])
         for ref_col, store_col in CATEGORICAL.items():
             row[f"psi_{store_col}"] = categorical_psi(reference["categorical"][ref_col], day[store_col])
-        airports = set(reference["categorical"]["ORIGIN"]) | set(reference["categorical"]["DEST"])
-        row["unseen_airport_share"] = float((~day["origin"].isin(airports) | ~day["dest"].isin(airports)).mean())
         versions = sorted(set(day["model_version"].dropna().astype(str)))
         row["model_versions"] = ",".join(versions) if versions else "unknown"
-        row["main_version"] = day["model_version"].fillna("unknown").astype(str).mode().iloc[0]
         row["predictions_done_at"] = day["predicted_at"].max()
         row["labels_done_at"] = labelled["labeled_at"].max() if len(labelled) else None
         rows.append(row)
@@ -213,114 +220,93 @@ def ks_report(live, reference):
     return pd.DataFrame(rows).set_index("input")
 
 
+def per_group(labelled, column):
+    """Labelled flights, macro-F1 and accuracy for each value of `column`."""
+    rows = {key: {"flights": len(part), "macro_f1": macro_f1(part["prediction"], part["label"]),
+                  "accuracy": (part["prediction"] == part["label"]).mean()}
+            for key, part in labelled.groupby(column)}
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["flights", "macro_f1", "accuracy"])
+
+
 def version_report(live):
+    """Macro-F1 and accuracy of each model version on its labelled live flights."""
     labelled = live[live["label"].notna()]
-    versions = labelled["model_version"].fillna("unknown").astype(str)
-    grouped = labelled.assign(version=versions, correct=labelled["prediction"] == labelled["label"],
-                              on_time=labelled["label"] == "on_time").groupby("version")
-    return pd.DataFrame({"flights": grouped.size(), "accuracy": grouped["correct"].mean(),
-                         "always_on_time": grouped["on_time"].mean()})
+    return per_group(labelled.assign(version=labelled["model_version"].fillna("unknown").astype(str)), "version")
 
 
 def subgroup_report(live, column, recent_days=RECENT_DAYS, min_flights=MIN_GROUP_FLIGHTS):
-    """Accuracy per group (airline, airport) in the recent window vs the days before it.
+    """Macro-F1 per airline or airport over the last labelled days, weakest first (dashboard only).
 
-    `gap` = accuracy minus the group's own always-on_time accuracy, so groups with many
-    delays are judged fairly. `degraded`: the gap got worse by more than SUBGROUP_DROP_LIMIT.
-    `weak`: the group sits more than WEAK_GAP_LIMIT below its always-on_time right now.
-    Pass `since` to report() to leave out days served by an earlier model.
+    `gap` = the group's macro-F1 minus the overall macro-F1 of the same days.
     """
-    labelled = live[live["label"].notna()].assign(
-        correct=lambda d: d["prediction"] == d["label"], on_time=lambda d: d["label"] == "on_time")
-    columns = ["flights_recent", "accuracy_recent", "gap_recent", "flights_before", "accuracy_before",
-               "gap_before", "change", "degraded", "weak"]
+    labelled = live[live["label"].notna()]
     if labelled.empty:
-        return pd.DataFrame(columns=columns)
-    dates = sorted(labelled["fl_date"].unique())
-    cutoff = dates[-recent_days] if len(dates) > recent_days else dates[0]
-
-    def summarise(part, suffix):
-        g = part.groupby(column)
-        return pd.DataFrame({f"flights_{suffix}": g.size(), f"accuracy_{suffix}": g["correct"].mean(),
-                             f"gap_{suffix}": g["correct"].mean() - g["on_time"].mean()})
-
-    table = summarise(labelled[labelled["fl_date"] >= cutoff], "recent").join(
-        summarise(labelled[labelled["fl_date"] < cutoff], "before"), how="left")
-    table = table[table["flights_recent"] >= min_flights]
-    table["change"] = table["gap_recent"] - table["gap_before"]
-    enough_before = table["flights_before"].fillna(0) >= min_flights
-    table["degraded"] = enough_before & (table["change"] < -SUBGROUP_DROP_LIMIT)
-    table["weak"] = table["gap_recent"] < -WEAK_GAP_LIMIT
-    return table.sort_values("gap_recent")
+        return pd.DataFrame(columns=["flights", "macro_f1", "accuracy", "gap"])
+    recent = labelled[labelled["fl_date"].isin(sorted(labelled["fl_date"].unique())[-recent_days:])]
+    table = per_group(recent, column)
+    table = table[table["flights"] >= min_flights]
+    table["gap"] = table["macro_f1"] - macro_f1(recent["prediction"], recent["label"])
+    return table.sort_values("gap")
 
 
-def alarms(daily, subgroups=None):
-    """Alarms with the date they concern and the moment they could have fired in real time."""
+def previous_median(values, i):
+    """Median of the values before position i (up to HISTORY_DAYS of them), NaN if fewer than MIN_HISTORY."""
+    history = values[max(0, i - HISTORY_DAYS):i]
+    return float(np.median(history)) if len(history) >= MIN_HISTORY else np.nan
+
+
+def alarms(daily):
+    """The three alarms, with the date they concern and the moment they could have fired in real time.
+
+    Each alarm fires once, on the first day of a run of bad days, and again only after a normal day.
+    """
     found = []
 
-    streak = 0
+    # 1. Performance, on fully labelled days only (a day without labels breaks the run).
+    f1s, streak = [], 0
     for date, row in daily.iterrows():
         if row["labelled_share"] < LABELLED_COMPLETE:
             streak = 0
             continue
-        streak = streak + 1 if row["gap"] < -BASELINE_GAP_LIMIT else 0
+        normal = previous_median(f1s, len(f1s))
+        f1s.append(row["macro_f1"])
+        reasons = []
+        if row["macro_f1"] < row["macro_f1_always_on_time"]:
+            reasons.append(f"below always-on_time's {row['macro_f1_always_on_time']:.3f}")
+        if row["macro_f1"] < normal - F1_DROP_LIMIT:
+            reasons.append(f"below the median {normal:.3f} of previous days")
+        streak = streak + 1 if reasons else 0
         if streak == CONSECUTIVE_DAYS:  # fires once, on the second bad day in a row
-            found.append({"fl_date": date, "alarm": "error",
-                          "detail": f"accuracy {row['accuracy']:.3f} vs always-on_time {row['always_on_time']:.3f}, "
-                                    f"{CONSECUTIVE_DAYS} days in a row",
+            found.append({"fl_date": date, "alarm": "performance",
+                          "detail": f"macro-F1 {row['macro_f1']:.3f} {' and '.join(reasons)}, "
+                                    f"{CONSECUTIVE_DAYS} days in a row (accuracy {row['accuracy']:.3f})",
                           "could_fire_at": row["labels_done_at"]})
-        if streak > CONSECUTIVE_DAYS:
-            streak = CONSECUTIVE_DAYS  # keep the alarm on without repeating it every day
 
-    # The alarms below compare whole days: a day still in progress would look like drift.
+    # 2 and 3 compare whole days: a day still in progress would look like drift.
     finished = daily[daily["complete"]]
     psi_cols = [c for c in daily.columns if c.startswith("psi_")]
+    drifting = False
     for date, row in finished.iterrows():
         high = {c[4:]: round(row[c], 3) for c in psi_cols if row[c] > PSI_LIMIT}
-        if high:
+        if high and not drifting:
             found.append({"fl_date": date, "alarm": "input drift", "detail": f"PSI > {PSI_LIMIT}: {high}",
                           "could_fire_at": row["predictions_done_at"]})
-        if row["unseen_airport_share"] > UNSEEN_LIMIT:
-            found.append({"fl_date": date, "alarm": "unseen airports",
-                          "detail": f"{row['unseen_airport_share']:.1%} of flights", "could_fire_at": row["predictions_done_at"]})
+        drifting = bool(high)
 
-    # Prediction mix: compared only with earlier days of the same model version (a new
-    # model is reported once as a "model change" instead), and fired once per run of
-    # deviating days, re-armed after a normal day.
-    shares, versions = finished["predicted_delay_share"], finished["main_version"]
-    running = False
-    for i, (date, share) in enumerate(shares.items()):
-        history = shares.iloc[:i][versions.iloc[:i] == versions.iloc[i]].tail(MIX_HISTORY_DAYS)
-        deviating = len(history) >= MIX_MIN_HISTORY and abs(share - history.median()) > MIX_JUMP_LIMIT
-        if deviating and not running:
+    shares, deviating_before = finished["predicted_delay_share"].tolist(), False
+    for i, (date, row) in enumerate(finished.iterrows()):
+        normal = previous_median(shares, i)
+        deviating = abs(shares[i] - normal) > MIX_JUMP_LIMIT  # False while there is no history (NaN)
+        if deviating and not deviating_before:
             found.append({"fl_date": date, "alarm": "prediction mix",
-                          "detail": f"predicted delay share {share:.3f} vs median {history.median():.3f} "
-                                    f"of previous days (model {versions.iloc[i]})",
-                          "could_fire_at": finished.loc[date, "predictions_done_at"]})
-        running = deviating
-        if i > 0 and versions.iloc[i] != versions.iloc[i - 1]:
-            found.append({"fl_date": date, "alarm": "model change",
-                          "detail": f"model {versions.iloc[i - 1]} -> {versions.iloc[i]}: predicted delay share "
-                                    f"{shares.iloc[i - 1]:.3f} -> {share:.3f}",
-                          "could_fire_at": finished.loc[date, "predictions_done_at"]})
+                          "detail": f"predicted delay share {shares[i]:.3f} vs median {normal:.3f} of previous "
+                                    f"days (model {row['model_versions']})",
+                          "could_fire_at": row["predictions_done_at"]})
+        deviating_before = deviating
 
-    for column, table in (subgroups or {}).items():
-        for group, row in table[table["degraded"]].iterrows():
-            found.append({"fl_date": "recent window", "alarm": f"subgroup degraded ({column})", "subject": group,
-                          "detail": f"{group}: gap {row['gap_before']:+.3f} -> {row['gap_recent']:+.3f}",
-                          "could_fire_at": None})
-        # A group already reported as degraded is not reported as weak too.
-        for group, row in table[table["weak"] & ~table["degraded"]].head(MAX_WEAK_ALARMS).iterrows():
-            found.append({"fl_date": "recent window", "alarm": f"subgroup weak ({column})", "subject": group,
-                          "detail": f"{group}: accuracy {row['accuracy_recent']:.3f}, "
-                                    f"{-row['gap_recent']:.1%} below always-on_time "
-                                    f"({int(row['flights_recent'])} flights)",
-                          "could_fire_at": None})
-
-    # `subject` identifies an alarm across runs (a flight date, or the airline/airport),
-    # so the same alarm is not reported twice.
-    table = pd.DataFrame(found, columns=["fl_date", "alarm", "subject", "detail", "could_fire_at"])
-    table["subject"] = table["subject"].fillna(table["fl_date"])
+    # `subject` identifies an alarm across runs (its flight date), so it is reported only once.
+    table = pd.DataFrame(found, columns=["fl_date", "alarm", "detail", "could_fire_at"])
+    table["subject"] = table["fl_date"]
     return table
 
 
@@ -350,11 +336,8 @@ class PrometheusMetrics:
 
 
 def prometheus_metrics(live, daily, versions, subgroups, found, now=None):
-    """The monitoring results as Prometheus gauges, pushed to the Pushgateway after each run.
-
-    Per flight date (label fl_date), the latest finished day as plain series (easy to plot
-    over time), per model version, the weakest groups, and the alarms currently raised.
-    """
+    """The monitoring results as Prometheus gauges, pushed to the Pushgateway after each run:
+    per flight date, the latest day, per model version, the weakest groups, and the alarms."""
     m = PrometheusMetrics()
     m.add("run_timestamp_seconds", now if now is not None else pd.Timestamp.now(tz="UTC").timestamp(),
           "When the monitor last ran (Unix time)")
@@ -362,52 +345,35 @@ def prometheus_metrics(live, daily, versions, subgroups, found, now=None):
     m.add("labelled_flights", int(live["label"].notna().sum()), "Live flights with a label in the window")
 
     for date, row in daily.iterrows():
-        m.add("day_flights", row["flights"], "Live flights per flight date", fl_date=date)
+        m.add("day_macro_f1", row["macro_f1"], "Macro-F1 per flight date", fl_date=date)
+        m.add("day_macro_f1_always_on_time", row["macro_f1_always_on_time"],
+              "Macro-F1 of always predicting on_time", fl_date=date)
         m.add("day_accuracy", row["accuracy"], "Accuracy per flight date", fl_date=date)
-        m.add("day_always_on_time", row["always_on_time"], "Accuracy of always predicting on_time", fl_date=date)
-        m.add("day_gap", row["gap"], "Accuracy minus always-on_time accuracy", fl_date=date)
         m.add("day_true_delay_share", row["true_delay_share"], "Share of flights really delayed", fl_date=date)
         if row["complete"]:
             m.add("day_predicted_delay_share", row["predicted_delay_share"],
                   "Share of flights the model predicts as delayed", fl_date=date)
-            for col in [c for c in daily.columns if c.startswith("psi_")]:
-                m.add("day_psi", row[col], "PSI of an input against the training reference",
-                      fl_date=date, input=col[4:])
 
     labelled = daily[daily["labelled_share"] >= LABELLED_COMPLETE]
     if len(labelled):
-        last = labelled.iloc[-1]
-        m.add("latest_accuracy", last["accuracy"], "Accuracy on the latest fully labelled flight date")
-        m.add("latest_always_on_time", last["always_on_time"], "Always-on_time accuracy on that date")
-        m.add("latest_gap", last["gap"], "Accuracy minus always-on_time on that date")
-        m.add("latest_true_delay_share", last["true_delay_share"], "Share really delayed on that date")
-        m.add("latest_labelled_date_info", 1, "The latest fully labelled flight date", fl_date=labelled.index[-1])
+        m.add("latest_macro_f1", labelled.iloc[-1]["macro_f1"], "Macro-F1 on the latest fully labelled flight date")
+        m.add("latest_accuracy", labelled.iloc[-1]["accuracy"], "Accuracy on the latest fully labelled flight date")
     finished = daily[daily["complete"]]
     if len(finished):
-        last = finished.iloc[-1]
-        m.add("latest_predicted_delay_share", last["predicted_delay_share"],
-              "Share predicted delayed on the latest finished flight date")
         for col in [c for c in daily.columns if c.startswith("psi_")]:
-            m.add("latest_psi", last[col], "PSI of an input on the latest finished flight date", input=col[4:])
-        m.add("latest_unseen_airport_share", last["unseen_airport_share"],
-              "Flights from/to airports unseen in training, latest finished date")
+            m.add("latest_psi", finished.iloc[-1][col], "PSI of an input on the latest finished flight date",
+                  input=col[4:])
 
     for version, row in versions.iterrows():
+        m.add("version_macro_f1", row["macro_f1"], "Macro-F1 per model version", version=version)
         m.add("version_accuracy", row["accuracy"], "Accuracy per model version", version=version)
-        m.add("version_always_on_time", row["always_on_time"], "Always-on_time accuracy per version", version=version)
-        m.add("version_flights", row["flights"], "Labelled flights per model version", version=version)
 
     for column, table in subgroups.items():
         for group, row in table.head(10).iterrows():  # the 10 weakest groups per column
-            m.add("subgroup_gap", row["gap_recent"], "Accuracy minus always-on_time, recent window",
-                  column=column, group=group)
-            m.add("subgroup_accuracy", row["accuracy_recent"], "Accuracy, recent window", column=column, group=group)
-            m.add("subgroup_flights", row["flights_recent"], "Labelled flights, recent window",
+            m.add("subgroup_gap", row["gap"], "Macro-F1 minus the overall macro-F1, last labelled days",
                   column=column, group=group)
 
     m.add("alarms_active", len(found), "Alarms raised by the latest run")
-    for alarm, count in found["alarm"].value_counts().items():
-        m.add("alarms_by_type", count, "Alarms raised by the latest run, per type", alarm=alarm)
     for _, row in found.iterrows():
         m.add("alarm", 1, "One series per alarm raised by the latest run",
               alarm=row["alarm"], subject=row["subject"])
@@ -456,21 +422,21 @@ def main(argv=None):
         return
     daily = daily_report(live, reference)
     subgroups = {"carrier": subgroup_report(live, "carrier"), "origin": subgroup_report(live, "origin")}
-    found = alarms(daily, subgroups)
+    found = alarms(daily)
     versions, ks = version_report(live), ks_report(live, reference)
 
     pd.set_option("display.width", 220)
     pd.set_option("display.max_columns", 30)
     print(f"{len(live):,} live flights, {live['label'].notna().sum():,} labelled, "
           f"flight dates {daily.index.min()} .. {daily.index.max()}\n")
-    show = ["flights", "labelled_share", "accuracy", "always_on_time", "gap", "predicted_delay_share",
-            "true_delay_share", *[c for c in daily.columns if c.startswith("psi_")], "unseen_airport_share",
+    show = ["flights", "labelled_share", "macro_f1", "macro_f1_always_on_time", "accuracy",
+            "predicted_delay_share", "true_delay_share", *[c for c in daily.columns if c.startswith("psi_")],
             "model_versions"]
     print("== Per flight date\n" + daily[show].round(3).to_string() + "\n")
     print("== Per model version\n" + versions.round(3).to_string() + "\n")
     print("== Inputs, all live data vs reference (KS and PSI)\n" + ks.round(4).to_string() + "\n")
     for column, table in subgroups.items():
-        print(f"== Worst {column}s, last {RECENT_DAYS} labelled days (gap = accuracy - always-on_time)\n"
+        print(f"== Weakest {column}s, last {RECENT_DAYS} labelled days (gap = macro-F1 - overall macro-F1)\n"
               + table.head(8).round(3).to_string() + "\n")
     print("== Alarms\n" + (found.drop(columns="subject").to_string(index=False) if len(found) else "none"))
     if args.alarms_json:

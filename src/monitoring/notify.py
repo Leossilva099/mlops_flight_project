@@ -2,7 +2,8 @@
 
 Reads the alarms written by `monitor.py report --alarms-json` and creates an issue,
 labelled "monitoring", for each alarm that has no issue yet (open or closed: closing an
-issue means "seen and handled", so it is not reopened). At most MAX_NEW issues per run.
+issue means "seen and handled", so it is not reopened). There is no limit per run:
+every alarm is reported (monitor.py raises at most one per alarm type and flight date).
 
 Uses only the standard library and the token GitHub Actions provides:
     GITHUB_TOKEN=... GITHUB_REPOSITORY=owner/repo python src/monitoring/notify.py alarms.json
@@ -15,7 +16,6 @@ import urllib.error
 import urllib.request
 
 LABEL = "monitoring"
-MAX_NEW = 10
 
 
 def issue_title(alarm):
@@ -36,15 +36,15 @@ def issue_body(alarm, run_url=None):
     return "\n".join(lines)
 
 
-def plan_issues(alarms, existing_titles, limit=MAX_NEW):
-    """The alarms that need a new issue: no issue with the same title yet, one per title, at most `limit`."""
+def plan_issues(alarms, existing_titles):
+    """The alarms that need a new issue: no issue with the same title yet, one per title."""
     seen, new = set(existing_titles), []
     for alarm in alarms:
         title = issue_title(alarm)
         if title not in seen:
             seen.add(title)
             new.append(alarm)
-    return new[:limit]
+    return new
 
 
 class GitHub:

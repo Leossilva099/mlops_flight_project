@@ -43,6 +43,36 @@ checkout: the runner cleans its checkout on every job, which would delete the to
    docker logs prometheus 2>&1 | grep -iE "remote|error" | tail
    ```
 
+## Hourly trigger (cron on VM2)
+
+Workflow 5 has `schedule: cron "17 * * * *"`, but GitHub never started those scheduled runs
+for this repository (none in 9+ hours). So VM2 starts the workflow itself every hour through
+GitHub's `workflow_dispatch` API, the same as clicking "Run workflow".
+
+1. Store a GitHub token that may start workflows on this repository (fine-grained: "Actions:
+   Read and write" on this repository; or classic: scope `repo`), without it appearing on screen
+   or in the shell history. Paste the token after pressing Enter:
+   ```bash
+   read -rs TOKEN && printf '%s' "$TOKEN" > ~/monitoring/secrets/github-dispatch-token && unset TOKEN
+   chmod 600 ~/monitoring/secrets/github-dispatch-token
+   ```
+2. Test it once. `204` means GitHub accepted it, and a new run of workflow 5 appears:
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+     -H "Authorization: Bearer $(cat ~/monitoring/secrets/github-dispatch-token)" \
+     -H "Accept: application/vnd.github+json" \
+     https://api.github.com/repos/Leossilva099/mlops_flight_project/actions/workflows/5_monitoring.yml/dispatches \
+     -d '{"ref":"main"}'
+   ```
+3. `crontab -e`, and add this line (`\%` because a plain `%` means "new line" in a crontab):
+   ```
+   17 * * * * curl -s -X POST -H "Authorization: Bearer $(cat /home/admin/monitoring/secrets/github-dispatch-token)" -H "Accept: application/vnd.github+json" https://api.github.com/repos/Leossilva099/mlops_flight_project/actions/workflows/5_monitoring.yml/dispatches -d '{"ref":"main"}' -w '\%{http_code} \%{time_total}s\n' -o /dev/null >> /home/admin/monitoring/dispatch.log 2>&1
+   ```
+   Every hour adds one line to `~/monitoring/dispatch.log`: `204` is a success, `401` means the
+   token expired (create a new one and repeat step 1).
+
+Runs started this way show as "Manually run" by the token's owner on GitHub.
+
 ## One-time setup in Grafana Cloud
 
 Dashboards → New → Import → upload `grafana-dashboard.json` → pick the Grafana Cloud
@@ -51,6 +81,19 @@ Prometheus data source (`grafanacloud-<stack>-prom`) → Import.
 ## Metrics
 
 All series start with `flight_monitor_` and are produced by
-`src/monitoring/monitor.py report --metrics-out`: accuracy and always-on_time per flight date
-and for the latest labelled date, predicted and real delay share, PSI per input, accuracy per
-model version, the 10 weakest airlines and origin airports, and one series per raised alarm.
+`src/monitoring/monitor.py report --metrics-out`: macro-F1 (the main metric, with always-on_time's
+macro-F1 as the floor) and accuracy (the leaderboard's metric) per flight date and for the latest
+labelled date; predicted and real delay share; PSI per input; macro-F1 and accuracy per model
+version; the 10 weakest airlines and origin airports; and one series per raised alarm.
+
+## Alarms
+
+Three, each opened as one GitHub issue (title: alarm type and flight date), never twice:
+
+| Alarm | Fires when |
+|---|---|
+| performance | macro-F1 below always-on_time's, or more than 0.05 below its median over the previous days, on 2 fully labelled days in a row |
+| input drift | an input's PSI is above 0.25 on a finished day |
+| prediction mix | the share predicted as delayed moves more than 0.10 away from its median over the previous days |
+
+Airlines and airports are shown on the dashboard only, without alarms.
