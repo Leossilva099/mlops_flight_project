@@ -3,12 +3,15 @@ import json
 import os
 import random
 import sqlite3
+import subprocess
 import sys
+import tempfile
 
 import pandas as pd
 
 LABELS = ("on_time", "moderate_delay", "severe_delay")
 CHUNK = 10_000
+API_DIR = os.getenv('SERVING_APP_DIR', '/app')
 
 challenger_alias = os.getenv('CHALLENGER_ALIAS', 'staging')
 champion_alias = os.getenv('CHAMPION_ALIAS', 'production')
@@ -47,7 +50,7 @@ def load_labelled(db_path, days, max_flights, seed=42):
         if len(ids) > max_flights:
             ids = sorted(random.Random(seed).sample(ids, max_flights))
         records, labels = [], []
-        for i in range(0, len(ids), 900):
+        for i in range(0, len(ids), 900):  # SQLite limit on query parameters
             part = ids[i:i + 900]
             rows = conn.execute(
                 f"SELECT instance, label FROM predictions WHERE id IN ({','.join('?' * len(part))}) ORDER BY id",
@@ -60,30 +63,31 @@ def load_labelled(db_path, days, max_flights, seed=42):
         conn.close()
 
 
-def records_to_frame():
-    for module in ("serving.app", "app"):
-        try:
-            mod = __import__(module, fromlist=["_records_to_frame"])
-            print(f"Input conversion: {module}._records_to_frame (same as the API)")
-            return mod._records_to_frame
-        except Exception:
-            continue
-    print("Input conversion: pandas.DataFrame (API helper not importable)")
-    return lambda records: pd.DataFrame([r if isinstance(r, dict) else {} for r in records])
+def predict_one_model(alias, flights_file, out_file):
+    import mlflow.pyfunc
 
+    sys.path.insert(0, API_DIR)  # the serving image keeps app.py in /app (src/serving/Dockerfile)
+    import app as api
 
-def predict(model, records, to_frame):
-    out = []
-    for i in range(0, len(records), CHUNK):
-        result = model.predict(to_frame(records[i:i + CHUNK]))
-        if isinstance(result, pd.DataFrame):
-            result = result.iloc[:, 0]
-        out.extend(str(v) for v in list(result))
-    return out
+    store = api.open_store()
+    if store is None:
+        raise RuntimeError("Could not open the prediction store: cannot rebuild the flight history")
+    model = mlflow.pyfunc.load_model(f"models:/{model_name}@{alias}")
 
-
-def decide(challenger_f1, champion_f1):
-    return challenger_f1 >= champion_f1
+    with open(flights_file) as f:
+        records = json.load(f)
+    dates = pd.to_datetime([r.get("FL_DATE") for r in records], errors="coerce").strftime("%Y-%m-%d")
+    predicted = [None] * len(records)
+    for _, positions in pd.Series(range(len(records))).groupby(dates.fillna("unknown")):
+        positions = positions.tolist()
+        for i in range(0, len(positions), CHUNK):
+            part = positions[i:i + CHUNK]
+            frame = api.records_to_frame([records[j] for j in part])  # same steps as /classify
+            frame = api.attach_context(frame, store, "live")
+            for j, label in zip(part, api.predict_labels(model, frame, CHUNK)):
+                predicted[j] = label
+    with open(out_file, "w") as f:
+        json.dump(predicted, f)
 
 
 def main():
@@ -92,9 +96,15 @@ def main():
     parser.add_argument("--days", type=int, default=14, help="last N labelled flight dates")
     parser.add_argument("--max-flights", type=int, default=50_000, help="random sample cap (memory/CPU on VM2)")
     parser.add_argument("--min-flights", type=int, default=1_000, help="below this, not enough data to judge")
+    parser.add_argument("--predict", metavar="ALIAS", help=argparse.SUPPRESS)
+    parser.add_argument("--flights", help=argparse.SUPPRESS)
+    parser.add_argument("--out", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    import mlflow.pyfunc
+    if args.predict:
+        predict_one_model(args.predict, args.flights, args.out)
+        return
+
     from mlflow.exceptions import MlflowException
     from mlflow.tracking import MlflowClient
 
@@ -116,20 +126,28 @@ def main():
 
     records, labels, window = load_labelled(args.db, args.days, args.max_flights)
     if len(records) < args.min_flights:
-        print(f"Only {len(records)} labelled live flights (< {args.min_flights}): not enough to judge, passes the gate (the WF2 offline gate still applies)")
+        print(f"Only {len(records)} labelled live flights (< {args.min_flights}): "
+              "not enough to judge, passes the gate (the WF2 offline gate still applies)")
         return
     print(f"Replaying {len(records):,} labelled live flights, flight dates {window[0]} .. {window[1]}")
 
-    to_frame = records_to_frame()
     scores = {}
-    for alias, version in ((challenger_alias, challenger), (champion_alias, champion)):
-        model = mlflow.pyfunc.load_model(f"models:/{model_name}@{alias}")
-        predicted = predict(model, records, to_frame)
-        scores[alias] = (macro_f1(predicted, labels), accuracy(predicted, labels))
-        print(f"  {alias:<11} v{version.version}: macro-F1 {scores[alias][0]:.4f}  accuracy {scores[alias][1]:.4f}")
+    with tempfile.TemporaryDirectory() as tmp:
+        flights_file = os.path.join(tmp, "flights.json")
+        with open(flights_file, "w") as f:
+            json.dump(records, f)  
+        for alias, version in ((challenger_alias, challenger), (champion_alias, champion)):
+            # Each model runs in its own Python process: models bring their own feature code
+            out_file = os.path.join(tmp, f"{alias}.json")
+            subprocess.run([sys.executable, os.path.abspath(__file__), "--predict", alias,
+                            "--flights", flights_file, "--out", out_file], check=True)
+            with open(out_file) as f:
+                predicted = json.load(f)
+            scores[alias] = (macro_f1(predicted, labels), accuracy(predicted, labels))
+            print(f"  {alias:<11} v{version.version}: macro-F1 {scores[alias][0]:.4f}  accuracy {scores[alias][1]:.4f}")
 
     c_f1, p_f1 = scores[challenger_alias][0], scores[champion_alias][0]
-    if not decide(c_f1, p_f1):
+    if c_f1 < p_f1:
         print(f"'{challenger_alias}' macro-F1 {c_f1:.4f} < '{champion_alias}' {p_f1:.4f} "
               f"on the same live flights: not promoted, production keeps version {champion.version}")
         sys.exit(1)
