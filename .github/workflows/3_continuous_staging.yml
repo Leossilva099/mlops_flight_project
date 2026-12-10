@@ -19,16 +19,35 @@ env:
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME }}
 
 jobs:
-  stage-tests:
+  replay-gate:
     # Run when triggered manually, or when CD finished successfully
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    # Runs on VM1: it can reach the MLflow server
+    runs-on: [self-hosted, vm2]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare staging with production on labelled live flights
+        shell: bash
+        run: |
+          docker cp src/model-promotion/replay_gate.py serving-prod:/tmp/replay_gate.py
+          docker exec \
+            -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
+            -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
+            -e CHALLENGER_ALIAS=staging \
+            -e CHAMPION_ALIAS=production \
+            serving-prod python /tmp/replay_gate.py \
+              --db /data/serving.db --days 14 --max-flights 50000
+
+
+  # 2. The gate passed: promote model and image to production
+  promote:
+    needs: replay-gate
     runs-on: [self-hosted, vm1]
 
     steps:
       - uses: actions/checkout@v4
 
-      # Installs uv; uv downloads Python 3.13 itself
       - uses: astral-sh/setup-uv@v6
 
       - uses: docker/login-action@v3
@@ -37,43 +56,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # GHCR requires lowercase image names
       - name: Set lowercase image prefix
         run: echo "IMAGE_PREFIX=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
 
-      # Remove leftovers from previous runs
-      - name: Clean up old staging container
-        run: docker rm -f serving-staging || true
-
-      # Start the staging image (dummy mode until the flight model is integrated)
-      - run: docker pull ${{ env.IMAGE_PREFIX }}/serving:staging
-      - name: Start staging container
-        env:
-          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
-          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
-          MODEL_ALIAS: staging
-          SERVING_DUMMY_MODE: "false"
-        run: |
-          docker run -d \
-            --name serving-staging \
-            -p 8080:8080 \
-            -e MLFLOW_TRACKING_URI \
-            -e MLFLOW_TRACKING_USERNAME \
-            -e MLFLOW_TRACKING_PASSWORD \
-            -e MODEL_ALIAS \
-            -e MLFLOW_MODEL_NAME \
-            -e SERVING_DUMMY_MODE \
-            ${{ env.IMAGE_PREFIX }}/serving:staging
-
-      # E2E tests wait for /health themselves
-      - name: Run E2E tests on staging
-        run: uv run --project src/serving pytest src/tests/test_e2e.py -v
-
-      - name: Show container logs on failure
-        if: failure()
-        run: docker logs serving-staging || true
-
-      # Promote model and image to production
       - name: Promote model to production
         env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
@@ -84,10 +69,6 @@ jobs:
 
       - name: Push serving production image
         run: |
+          docker pull ${{ env.IMAGE_PREFIX }}/serving:staging
           docker tag ${{ env.IMAGE_PREFIX }}/serving:staging ${{ env.IMAGE_PREFIX }}/serving:production
           docker push ${{ env.IMAGE_PREFIX }}/serving:production
-
-      # Always remove the staging container
-      - name: Remove staging container
-        if: always()
-        run: docker rm -f serving-staging || true
