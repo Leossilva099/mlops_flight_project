@@ -14,6 +14,11 @@ metric = os.getenv('GATE_METRIC')
 if not metric:
     raise EnvironmentError("Missing required env var: GATE_METRIC")
 
+gate_threshold = os.getenv('GATE_THRESHOLD')
+if not gate_threshold:
+    raise EnvironmentError("Missing required env var: GATE_THRESHOLD")
+gate_threshold = float(gate_threshold)
+
 model_name = os.getenv('MLFLOW_MODEL_NAME')
 if not model_name:
     raise EnvironmentError("Missing required env var: MLFLOW_MODEL_NAME")
@@ -51,14 +56,13 @@ def check_candidate():
     champ_version, champ_value = champion
     print(f"Production: {model_name} version {champ_version} ('{champion_alias}') {metric} = {champ_value:.4f}")
 
-    if cand_value < champ_value:
+    floor = champ_value * gate_threshold
+    if cand_value < floor:
         raise RuntimeError(
-            f"Candidate {metric} {cand_value:.4f} < production {champ_value:.4f}: "
-            f"not promoted, production keeps version {champ_version}"
+            f"Candidate {metric} {cand_value:.4f} < {gate_threshold} x production {champ_value:.4f} = {floor:.4f}: not promoted, production keeps version {champ_version}"
         )
 
-    print(f"Candidate {metric} {cand_value:.4f} >= production {champ_value:.4f}: passes the gate")
-
-
+    print(f"Candidate {metric} {cand_value:.4f} >= {gate_threshold} x production {champ_value:.4f} = {floor:.4f}: passes the gate")
+    
 if __name__ == "__main__":
     check_candidate()

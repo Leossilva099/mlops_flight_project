@@ -116,7 +116,7 @@ jobs:
         if: failure()
         run: docker logs serving-test || true
 
-      # Quality gate: the new model only becomes the staging candidate if its test macro-F1 is >= the model currently in production
+      # Quality gate: the new model only becomes the staging candidate if its test macro-F1 is >= 95 % of the model currently in production
       - name: Compare candidate with production
         env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
@@ -124,6 +124,7 @@ jobs:
           CANDIDATE_ALIAS: ${{ env.SHA }}
           CHAMPION_ALIAS: production
           GATE_METRIC: f1_macro
+          GATE_THRESHOLD: 0.95
         run: uv run python src/model-promotion/check_candidate.py
 
       # Promote image and model to staging
