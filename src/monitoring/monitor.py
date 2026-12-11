@@ -142,7 +142,7 @@ def load_live(db_path, since=None, days=None):
 # --- Reports ----------------------------------------------------------------------------
 
 def macro_f1(predicted, true):
-    """Mean of the per-class F1 over the three labels."""
+    """Mean of the per-class F1 over the three labels (a class never predicted nor true counts 0)."""
     predicted, true = np.asarray(predicted, dtype=object), np.asarray(true, dtype=object)
     if not len(true):
         return np.nan
