@@ -1,12 +1,6 @@
-"""End-to-end tests against a running serving container.
+"""End-to-end tests against a running serving container (dummy mode or real model).
 
-The tests only use HTTP, so they work against either mode:
-- SERVING_DUMMY_MODE=true: every label must be "on_time".
-- real model: labels must be valid and consistent, whatever their values.
-
-Configuration:
-- SERVING_BASE_URL     (default http://localhost:8080)
-- E2E_STARTUP_TIMEOUT  seconds to wait for /health (default 60)
+Set SERVING_BASE_URL (default http://localhost:8080) and E2E_STARTUP_TIMEOUT (default 60 s).
 """
 import os
 import time
@@ -136,9 +130,7 @@ def test_classify_batch(dummy):
 
 
 def test_classify_preserves_order():
-    # The same records in reverse order must yield the same per-record labels, reversed.
-    # (Rotation features are batch-scoped, so a record's label need NOT match classifying
-    # it alone; what must hold is that each record keeps its label regardless of position.)
+    # The same records in reverse order must give the same labels, reversed.
     forward = labels_for(FLIGHTS)
     backward = labels_for(FLIGHTS[::-1])
     assert backward == forward[::-1]
@@ -150,8 +142,7 @@ def test_large_batch_spans_several_chunks(dummy):
     batch = [FLIGHTS[i % len(FLIGHTS)] for i in range(count)]
     labels = labels_for(batch)
     assert len(labels) == count
-    # Rotation features are batch-scoped, so labels are not required to equal the
-    # single-flight label; only validity and completeness are guaranteed here.
+    # Rotation features depend on the batch, so only validity and count are checked.
     if dummy:
         assert set(labels) == {"on_time"}
 

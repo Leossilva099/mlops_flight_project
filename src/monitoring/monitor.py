@@ -1,18 +1,7 @@
 """Live model monitoring: performance, input drift, prediction mix, and three alarms.
 
-Reads the prediction store written by the serving API (live rows only: sandbox and
-manual test traffic are ignored) and compares it with a reference built once from the
-training data, so the training data itself is not needed where the monitor runs.
-
-    # once, from the training data
-    python src/monitoring/monitor.py build-reference --parquet data/train_flights.parquet \
-        --out src/monitoring/reference.json
-    # whenever needed, against the production database or an exported copy
-    python src/monitoring/monitor.py report --db data/live.db --reference src/monitoring/reference.json
-
-Drift follows the course notebook: PSI with 10 bins cut at the reference deciles, new
-values clipped to the reference range, 0.0001 added to every share (< 0.1 stable,
-0.1-0.25 moderate, > 0.25 large), plus a two-sample KS test for numeric inputs.
+Compares the live rows of the prediction store with a reference built from the 2022 data.
+PSI follows the course notebook (10 bins at the reference deciles; > 0.25 is a large shift).
 """
 import argparse
 import json
@@ -26,32 +15,25 @@ from scipy.stats import ks_2samp
 LABELS = ("on_time", "moderate_delay", "severe_delay")
 TARGET = "ARR_DELAY_SEVERITY"
 
-# Reference column -> how the same input is read from a stored request record.
 NUMERIC = ["CRS_DEP_TIME_MINUTES", "CRS_ELAPSED_TIME", "DISTANCE"]
 CATEGORICAL = {"OP_UNIQUE_CARRIER": "carrier", "ORIGIN": "origin", "DEST": "dest"}
 
 PSI_EPS = 1e-4
 PSI_BINS = 10
-TOP_CATEGORIES = 30  # categorical PSI: the 30 largest reference categories + "other"
-KS_SAMPLE = 5000     # reference values kept per numeric input for the KS test
+TOP_CATEGORIES = 30  # categorical PSI: the 30 largest categories + "other"
+KS_SAMPLE = 5000
 
-# The three alarms. Main metric: macro-F1, the metric the models are selected on.
-# Always predicting on_time scores about 0.30 macro-F1 (perfect on one class, 0 on two).
-# 1. Performance: macro-F1 below always-on_time's, or more than F1_DROP_LIMIT below its
-#    median over the previous days, on CONSECUTIVE_DAYS fully labelled days in a row.
-CONSECUTIVE_DAYS = 2
-F1_DROP_LIMIT = 0.05
-# 2. Input drift: any input's PSI above PSI_LIMIT on a finished day.
-PSI_LIMIT = 0.25
-# 3. Prediction mix: the share of flights predicted as delayed moves more than
-#    MIX_JUMP_LIMIT away from its median over the previous days.
-MIX_JUMP_LIMIT = 0.10
+# Alarm limits. Always predicting on_time scores about 0.30 macro-F1, the floor.
+CONSECUTIVE_DAYS = 2        # performance: bad days in a row
+F1_DROP_LIMIT = 0.05        # performance: drop below the median of previous days
+PSI_LIMIT = 0.25            # input drift
+MIX_JUMP_LIMIT = 0.10       # prediction mix: change in the predicted delay share
 
-HISTORY_DAYS = 7            # "previous days" = up to the last 7 ...
-MIN_HISTORY = 3             # ... and at least 3 of them
-LABELLED_COMPLETE = 0.95    # a day counts as labelled once 95% of its flights have a label
-RECENT_DAYS = 7             # airlines and airports (dashboard only): the last 7 labelled days ...
-MIN_GROUP_FLIGHTS = 1000    # ... for groups with at least 1000 labelled flights
+HISTORY_DAYS = 7            # previous days: up to 7, at least 3
+MIN_HISTORY = 3
+LABELLED_COMPLETE = 0.95    # a day counts as labelled at 95% labels
+RECENT_DAYS = 7             # airlines and airports (dashboard only)
+MIN_GROUP_FLIGHTS = 1000
 
 
 # --- Small building blocks ------------------------------------------------------------
@@ -126,11 +108,7 @@ def build_reference(parquet_path, year=2022, seed=42):
 # --- Live data --------------------------------------------------------------------------
 
 def load_live(db_path, since=None, days=None):
-    """Live predictions from the store (read-only), with the numeric inputs parsed from each request.
-
-    `since` keeps flight dates on or after a date; `days` keeps only the last N flight dates
-    (the scheduled run uses it to stay light on the production machine).
-    """
+    """Live predictions from the store (read-only); `days` keeps only the last N flight dates."""
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(predictions)")}
@@ -143,8 +121,7 @@ def load_live(db_path, since=None, days=None):
             if flight_dates:
                 start = flight_dates[-1][0]
                 since = max(since or start, start)
-        # Only the three numeric inputs are read out of each stored request, by SQLite itself:
-        # parsing whole records in Python would need over 1 GB for a few hundred thousand flights.
+        # SQLite extracts the three numeric inputs: parsing whole records in Python needs > 1 GB.
         live = pd.read_sql_query(
             "SELECT fl_date, carrier, origin, dest, prediction, label, predicted_at, labeled_at, "
             f"{version}, json_extract(instance, '$.CRS_DEP_TIME') AS raw_dep_time, "
@@ -203,9 +180,8 @@ def daily_report(live, reference):
         row["labels_done_at"] = labelled["labeled_at"].max() if len(labelled) else None
         rows.append(row)
     daily = pd.DataFrame(rows).set_index("fl_date")
-    # The newest date may still be in progress: the leaderboard sends a day's flights in
-    # batches (early flights first) and labels only once it has moved past that day. A day
-    # counts as complete once labels arrive or a newer date exists.
+    # The newest date may still be in progress (early flights first): it is complete
+    # once it is labelled or a newer date exists.
     daily["complete"] = (daily["labelled_share"] >= LABELLED_COMPLETE) | (daily.index != daily.index.max())
     return daily
 
@@ -235,10 +211,7 @@ def version_report(live):
 
 
 def subgroup_report(live, column, recent_days=RECENT_DAYS, min_flights=MIN_GROUP_FLIGHTS):
-    """Macro-F1 per airline or airport over the last labelled days, weakest first (dashboard only).
-
-    `gap` = the group's macro-F1 minus the overall macro-F1 of the same days.
-    """
+    """Macro-F1 per airline or airport over the last labelled days; gap = group minus overall."""
     labelled = live[live["label"].notna()]
     if labelled.empty:
         return pd.DataFrame(columns=["flights", "macro_f1", "accuracy", "gap"])
@@ -250,19 +223,16 @@ def subgroup_report(live, column, recent_days=RECENT_DAYS, min_flights=MIN_GROUP
 
 
 def previous_median(values, i):
-    """Median of the values before position i (up to HISTORY_DAYS of them), NaN if fewer than MIN_HISTORY."""
+    """Median of up to HISTORY_DAYS values before position i, NaN if fewer than MIN_HISTORY."""
     history = values[max(0, i - HISTORY_DAYS):i]
     return float(np.median(history)) if len(history) >= MIN_HISTORY else np.nan
 
 
 def alarms(daily):
-    """The three alarms, with the date they concern and the moment they could have fired in real time.
-
-    Each alarm fires once, on the first day of a run of bad days, and again only after a normal day.
-    """
+    """The three alarms. Each fires once per run of bad days, and again only after a normal day."""
     found = []
 
-    # 1. Performance, on fully labelled days only (a day without labels breaks the run).
+    # 1. Performance, on labelled days only.
     f1s, streak = [], 0
     for date, row in daily.iterrows():
         if row["labelled_share"] < LABELLED_COMPLETE:
@@ -282,7 +252,7 @@ def alarms(daily):
                                     f"{CONSECUTIVE_DAYS} days in a row (accuracy {row['accuracy']:.3f})",
                           "could_fire_at": row["labels_done_at"]})
 
-    # 2 and 3 compare whole days: a day still in progress would look like drift.
+    # 2 and 3: finished days only, a day in progress would look like drift.
     finished = daily[daily["complete"]]
     psi_cols = [c for c in daily.columns if c.startswith("psi_")]
     drifting = False
@@ -296,7 +266,7 @@ def alarms(daily):
     shares, deviating_before = finished["predicted_delay_share"].tolist(), False
     for i, (date, row) in enumerate(finished.iterrows()):
         normal = previous_median(shares, i)
-        deviating = abs(shares[i] - normal) > MIX_JUMP_LIMIT  # False while there is no history (NaN)
+        deviating = abs(shares[i] - normal) > MIX_JUMP_LIMIT  # False without history (NaN)
         if deviating and not deviating_before:
             found.append({"fl_date": date, "alarm": "prediction mix",
                           "detail": f"predicted delay share {shares[i]:.3f} vs median {normal:.3f} of previous "
@@ -304,7 +274,7 @@ def alarms(daily):
                           "could_fire_at": row["predictions_done_at"]})
         deviating_before = deviating
 
-    # `subject` identifies an alarm across runs (its flight date), so it is reported only once.
+    # `subject` identifies an alarm across runs, so its issue is opened only once.
     table = pd.DataFrame(found, columns=["fl_date", "alarm", "detail", "could_fire_at"])
     table["subject"] = table["fl_date"]
     return table
@@ -313,7 +283,7 @@ def alarms(daily):
 # --- Prometheus metrics ------------------------------------------------------------------
 
 class PrometheusMetrics:
-    """Gauges in the Prometheus text format, grouped per metric as the format requires."""
+    """Gauges in the Prometheus text format."""
 
     def __init__(self, prefix="flight_monitor_"):
         self.prefix, self.families = prefix, {}
@@ -336,8 +306,7 @@ class PrometheusMetrics:
 
 
 def prometheus_metrics(live, daily, versions, subgroups, found, now=None):
-    """The monitoring results as Prometheus gauges, pushed to the Pushgateway after each run:
-    per flight date, the latest day, per model version, the weakest groups, and the alarms."""
+    """The monitoring results as Prometheus gauges, for the Pushgateway."""
     m = PrometheusMetrics()
     m.add("run_timestamp_seconds", now if now is not None else pd.Timestamp.now(tz="UTC").timestamp(),
           "When the monitor last ran (Unix time)")

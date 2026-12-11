@@ -46,8 +46,8 @@ stages:
       size: 605889002
     - path: src/monitoring/monitor.py
       hash: md5
-      md5: d41014958b03ac53bf9e841680cbf1aa
-      size: 23785
+      md5: 7ec232fd22b40391964343fe4df4d6ab
+      size: 21690
     outs:
     - path: src/monitoring/reference.json
       hash: md5

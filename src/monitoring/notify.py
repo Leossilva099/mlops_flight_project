@@ -1,13 +1,6 @@
-"""Open one GitHub issue per new monitoring alarm.
+"""Open one GitHub issue per new monitoring alarm (an existing issue, open or closed, is not reopened).
 
-Reads the alarms written by `monitor.py report --alarms-json` and creates an issue,
-labelled "monitoring", for each alarm that has no issue yet (open or closed: closing an
-issue means "seen and handled", so it is not reopened). There is no limit per run:
-every alarm is reported (monitor.py raises at most one per alarm type and flight date).
-
-Uses only the standard library and the token GitHub Actions provides:
-    GITHUB_TOKEN=... GITHUB_REPOSITORY=owner/repo python src/monitoring/notify.py alarms.json
-    python src/monitoring/notify.py alarms.json --dry-run    # print, create nothing
+For normal runs, set GITHUB_REPOSITORY and GITHUB_TOKEN, then run: python src/monitoring/notify.py alarms.json [--dry-run]
 """
 import argparse
 import json
@@ -37,7 +30,7 @@ def issue_body(alarm, run_url=None):
 
 
 def plan_issues(alarms, existing_titles):
-    """The alarms that need a new issue: no issue with the same title yet, one per title."""
+    """The alarms with no issue of the same title yet."""
     seen, new = set(existing_titles), []
     for alarm in alarms:
         title = issue_title(alarm)
