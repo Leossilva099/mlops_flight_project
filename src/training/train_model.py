@@ -74,11 +74,12 @@ def resolve_tracking_uri():
     return os.getenv("MLFLOW_TRACKING_URI") or (Path(__file__).resolve().parents[2] / "mlruns").as_uri()
 
 HYPERPARAMS = [
-    {"n_estimators": 100, "num_leaves": 31, "learning_rate": 0.1},
     {"n_estimators": 300, "num_leaves": 31, "learning_rate": 0.05},
-    {"n_estimators": 300, "num_leaves": 63, "learning_rate": 0.1},
+    {"n_estimators": 500, "num_leaves": 31, "learning_rate": 0.05},
+    {"n_estimators": 300, "num_leaves": 47, "learning_rate": 0.05},
+    {"n_estimators": 500, "num_leaves": 31, "learning_rate": 0.03},
+    {"n_estimators": 200, "num_leaves": 31, "learning_rate": 0.08},
 ]
-
 
 def load_flight_data():
     path = Path(FEATURES_PARQUET_PATH)

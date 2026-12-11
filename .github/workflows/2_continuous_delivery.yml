@@ -71,7 +71,7 @@ jobs:
           COMMIT_SHA: ${{ env.SHA }}
           BALANCE_STRATEGY: none
           CLASS_WEIGHT: none
-          WEIGHT_POWER: "0.5"
+          WEIGHT_POWER: "0.75"
           SAMPLE_FRAC: "0.1"
         run: |
           docker run --rm \
