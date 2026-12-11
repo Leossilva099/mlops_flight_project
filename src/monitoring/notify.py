@@ -1,6 +1,6 @@
 """Open one GitHub issue per new monitoring alarm (an existing issue, open or closed, is not reopened).
 
-    python src/monitoring/notify.py alarms.json [--dry-run]
+For normal runs, set GITHUB_REPOSITORY and GITHUB_TOKEN, then run: python src/monitoring/notify.py alarms.json [--dry-run]
 """
 import argparse
 import json
